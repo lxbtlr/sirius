@@ -56,8 +56,8 @@ include(cmake/sirius-dependencies.cmake)
 add_library(sirius_objects OBJECT)
 add_subdirectory(src)
 
-include(cmake/sirius-nvrtc-device-runtime.cmake)
-include(cmake/sirius-substrait.cmake)
+# [upmem-strip] include(cmake/sirius-nvrtc-device-runtime.cmake)
+# [upmem-strip] include(cmake/sirius-substrait.cmake)
 
 include(cmake/sirius-targets.cmake)
 
@@ -68,7 +68,7 @@ include(cmake/sirius-install.cmake)
 if(ENABLE_STREAM_CHECK)
   message(
     STATUS "Stream check library will be built (loaded dynamically at runtime)")
-  add_subdirectory(utils/stream_check)
+  # [upmem-strip] add_subdirectory(utils/stream_check)
 else()
   message(
     STATUS

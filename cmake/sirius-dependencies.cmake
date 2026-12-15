@@ -238,8 +238,8 @@ endif()
 # Simpatico GPU compression engine Tests disabled here — run them via the
 # standalone simpatico_codegen build. Benchmark harness
 # (compress_with_plan_benchmark) is built by default.
-add_subdirectory(src/compression/simpatico_codegen
-                 "${CMAKE_BINARY_DIR}/simpatico_codegen" EXCLUDE_FROM_ALL)
+# [upmem-strip] add_subdirectory(src/compression/simpatico_codegen
+                 # [upmem-strip] "${CMAKE_BINARY_DIR}/simpatico_codegen" EXCLUDE_FROM_ALL)
 
 if(VCPKG_BUILD)
   # cucascade's topology discovery gained rmm includes (NUMA capacity
@@ -256,4 +256,4 @@ if(VCPKG_BUILD)
   endif()
 endif()
 
-add_subdirectory(rust)
+# [upmem-strip] add_subdirectory(rust)

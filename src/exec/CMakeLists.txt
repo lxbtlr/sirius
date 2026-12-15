@@ -1,5 +1,5 @@
 target_sources(
   sirius_objects
-  PRIVATE arrow_result_stream.cpp batch_stream.cpp stream_session.cpp
+  PRIVATE batch_stream.cpp stream_session.cpp
           stream_bind_catalog.cpp stream_plan_bindings.cpp
-          streaming_fragment.cpp)
+          )  # [upmem-strip] removed sources: streaming_fragment.cpp
