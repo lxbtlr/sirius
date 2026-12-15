@@ -29,8 +29,8 @@ if(SIRIUS_DEVELOPER_MODE)
 endif()
 
 set(SIRIUS_PLAN_BUILDER_LIBRARIES absl::strings utf8proc::utf8proc)
-add_library(sirius_plan_builder OBJECT src/c_api/plan.cpp src/c_api/error.cpp
-                                       src/c_api/version.cpp)
+add_library(sirius_plan_builder OBJECT  # [upmem-strip] removed sources: src/c_api/plan.cpp src/c_api/error.cpp
+                                       )  # [upmem-strip] removed sources: src/c_api/version.cpp
 set_target_properties(
   sirius_plan_builder
   PROPERTIES POSITION_INDEPENDENT_CODE ON

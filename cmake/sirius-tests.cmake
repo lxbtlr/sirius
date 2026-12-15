@@ -738,7 +738,7 @@ set_target_properties(
 
 # Export cleanup/ordering tests need neither a CUDA driver nor a DuckDB runtime.
 add_executable(
-  sirius_parquet_session_test src/output/parquet_session.cpp
+  sirius_parquet_session_test
                               test/cpp/output/test_parquet_session.cpp)
 target_compile_features(sirius_parquet_session_test PRIVATE cxx_std_20)
 set_target_properties(sirius_parquet_session_test

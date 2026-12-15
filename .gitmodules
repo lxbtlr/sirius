@@ -4,10 +4,6 @@
 	url = https://github.com/duckdb/duckdb.git
 	branch = v2.0-cyanoptera
 	ignore = dirty
-[submodule "substrait"]
-	path = substrait
-	url = https://github.com/sirius-db/duckdb-substrait-extension.git
-	branch = v2
 [submodule "cucascade"]
 	path = cucascade
 	url = https://github.com/NVIDIA/cuCascade.git
@@ -19,16 +15,6 @@
 [submodule "sirius-duckdb/vcpkg"]
 	path = sirius-duckdb/vcpkg
 	url = https://github.com/Microsoft/vcpkg.git
-[submodule "experimental/starrocks/starrocks"]
-	path = experimental/starrocks/starrocks
-	url = https://github.com/starrocks/starrocks
-[submodule "experimental/starrocks/brpc"]
-	path = experimental/starrocks/brpc
-	url = https://github.com/apache/brpc
-[submodule "experimental/doris/doris"]
-	path = experimental/doris/doris
-	url = https://github.com/apache/doris
-	shallow = true
 [submodule "sirius-duckdb/duckdb"]
 	path = sirius-duckdb/duckdb
 	url = https://github.com/duckdb/duckdb.git
