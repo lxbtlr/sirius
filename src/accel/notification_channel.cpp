@@ -1,0 +1,88 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "accel/notification_channel.hpp"
+
+#include <utility>
+
+namespace sirius::accel {
+
+notification_channel::event_notifier::event_notifier(notification_channel& channel)
+  : _channel(channel.shared_from_this())
+{
+  _channel->acquire_notifier();
+}
+
+notification_channel::event_notifier::~event_notifier() { _channel->release_notifier(); }
+
+void notification_channel::event_notifier::post() { _channel->notify(); }
+
+notification_channel::scoped_waiter::scoped_waiter(notification_channel& channel)
+  : _channel(channel.shared_from_this())
+{
+  std::lock_guard lock(_channel->_mutex);
+  _seen_notifications = _channel->_n_notifications;
+}
+
+notification_channel::wait_status notification_channel::scoped_waiter::wait()
+{
+  auto& ch = *_channel;
+  std::unique_lock lock(ch._mutex);
+  ch._cv.wait(lock, [&] {
+    return ch._n_notifications != _seen_notifications || ch._n_active_notifiers == 0 ||
+           !ch._is_running;
+  });
+  bool const notified =
+    std::exchange(_seen_notifications, ch._n_notifications) != ch._n_notifications;
+  if (!ch._is_running) { return wait_status::SHUTDOWN; }
+  return notified ? wait_status::NOTIFIED : wait_status::IDLE;
+}
+
+notification_channel::~notification_channel() { shutdown(); }
+
+std::unique_ptr<notification_channel::event_notifier> notification_channel::get_notifier()
+{
+  return std::make_unique<event_notifier>(*this);
+}
+
+void notification_channel::shutdown()
+{
+  std::lock_guard lock(_mutex);
+  _is_running = false;
+  _cv.notify_all();
+}
+
+void notification_channel::notify()
+{
+  std::lock_guard lock(_mutex);
+  ++_n_notifications;
+  _cv.notify_all();
+}
+
+void notification_channel::acquire_notifier()
+{
+  std::lock_guard lock(_mutex);
+  ++_n_active_notifiers;
+}
+
+void notification_channel::release_notifier()
+{
+  std::lock_guard lock(_mutex);
+  if (--_n_active_notifiers == 0) { _cv.notify_all(); }
+}
+
+}  // namespace sirius::accel
