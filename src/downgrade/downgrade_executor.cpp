@@ -22,9 +22,7 @@
 #include "downgrade/spill_policy.hpp"
 #include "log/logging.hpp"
 
-
 #include <absl/cleanup/cleanup.h>
-#include <cucascade/io/cache/fs_cache.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -45,7 +43,7 @@ namespace parallel {
 static std::string tier_to_string(sirius::accel::tier tier)
 {
   switch (tier) {
-    case sirius::accel::tier::DEVICE: return "GPU";
+    case sirius::accel::tier::DEVICE: return "DEVICE";
     case sirius::accel::tier::HOST: return "HOST";
     case sirius::accel::tier::DISK: return "DISK";
     default: return "UNKNOWN";
@@ -96,45 +94,14 @@ void downgrade_executor::start()
       _pool.reset();
     }
     cancel_pending_requests();
-    _stream_pool.reset();
   };
 
-  // HOST/DISK tier memory_spaces return device_id == -1; passing that to
-  // rmm::cuda_device_id or cudaSetDevice fails with cudaErrorInvalidDevice.
-  // Default the stream pool to GPU 0 for non-GPU tiers and skip per-thread
-  // CUDA binding entirely (the stream is ordering metadata; host/disk work
-  // is CPU-side).
-  {
-    int device_id = 0;
-    if (_space_id.tier == sirius::accel::tier::DEVICE && _memory_space) {
-      device_id = _memory_space->get_device_id();
-    }
-    _stream_pool = std::make_unique<cucascade::memory::exclusive_stream_pool>(
-      rmm::cuda_device_id{device_id}, _config.thread_pool.num_threads);
-  }
-
   _request_queue.reactivate();
-
-  sirius::exec::invocable<void()> per_thread_init = nullptr;
-  if (_memory_space && _space_id.tier == sirius::accel::tier::DEVICE) {
-    auto device_id  = _memory_space->get_device_id();
-    per_thread_init = [device_id]() {
-      // Pin each worker to its GPU; silent failure leaks downgrade memcpys
-      // across contexts.
-      cudaError_t err = cudaSetDevice(device_id);
-      if (err != cudaSuccess) {
-        throw std::runtime_error(
-          std::format("downgrade_executor per-thread init: cudaSetDevice({}) failed: {}",
-                      device_id,
-                      cudaGetErrorString(err)));
-      }
-    };
-  }
 
   _pool = std::make_unique<exec::bounded_thread_pool>(_config.thread_pool.num_threads,
                                                       _config.thread_pool.thread_name_prefix,
                                                       _config.thread_pool.cpu_affinity_list,
-                                                      std::move(per_thread_init));
+                                                      nullptr);
 
   _processing_thread = std::thread(&downgrade_executor::processing_loop, this);
 
@@ -163,7 +130,6 @@ void downgrade_executor::stop()
   cancel_pending_requests();
   if (_pool) { _pool->stop(); }
   _pool.reset();
-  _stream_pool.reset();
   _paused.store(false);
 }
 
@@ -232,15 +198,6 @@ void downgrade_executor::drain()
 {
   pause();
   resume();
-}
-
-void downgrade_executor::set_fs_cache(cucascade::io::cache::fs_cache* cache)
-{
-  std::lock_guard lock(_lifecycle_mutex);
-  if (_running.load() && !_paused.load()) {
-    throw std::logic_error("fs_cache must be rebound before start() or while paused");
-  }
-  _fs_cache = cache;
 }
 
 void downgrade_executor::processing_loop()
@@ -352,23 +309,7 @@ void downgrade_executor::processing_loop()
       }
       // A HOST source without DISK has nothing to convert into: TIER 1/2 would size, borrow and
       // dispatch repository batches, and extract and requeue tasks, without freeing anything.
-      // Only the fs_cache passes can relieve that space.
       bool const can_convert = !target_spaces.empty();
-
-      // === TIER 0: default-local fs_cache (HOST only, idle chunks first) ===
-      // Return unused staging buffers before spilling repository data. Credit both the
-      // completed and planned totals so byte-target requests do not over-dispatch batches.
-      if (_space_id.tier == sirius::accel::tier::HOST && _fs_cache &&
-          !predicate_satisfied(req.get()) && !target_completed()) {
-        auto const target =
-          req->target_bytes.has_value()
-            ? *req->target_bytes - req->bytes_freed.load(std::memory_order_relaxed)
-            : std::numeric_limits<std::size_t>::max();
-        auto const freed = reclaim_fs_cache(cucascade::io::cache::reclaim_mode::idle, target);
-        req->bytes_freed.fetch_add(freed, std::memory_order_relaxed);
-        planned_bytes.fetch_add(freed, std::memory_order_relaxed);
-        predicate_satisfied(req.get());
-      }
 
       // === TIER 1: Data repositories ===
       // Memory pressure is a global condition, so candidates are drawn from EVERY in-flight
@@ -448,9 +389,7 @@ void downgrade_executor::processing_loop()
             // have set satisfied while we were blocked waiting for a thread slot.
             if (req->satisfied.load()) break;
 
-            maybe_fail_stream_acquisition(stream_acquisition_site::repository);
-            auto exc_stream = _stream_pool->acquire_stream(
-              cucascade::memory::exclusive_stream_pool::stream_acquire_policy::GROW);
+            maybe_fail_dispatch(dispatch_site::repository);
             planned_bytes.fetch_add(candidate_bytes, std::memory_order_relaxed);
 
             _pool->dispatch(
@@ -459,7 +398,6 @@ void downgrade_executor::processing_loop()
                req_ptr    = req.get(),
                &res_mgr   = _reservation_manager,
                &targets   = target_spaces,
-               exc_stream = std::move(exc_stream),
                candidate_bytes,
                host_end_idx,
                &planned_bytes,
@@ -472,7 +410,7 @@ void downgrade_executor::processing_loop()
                 };
                 try {
                   auto result =
-                    cand->convert(targets, ::cuda::stream_ref{exc_stream.get()}, res_mgr, false);
+                    cand->convert(targets, res_mgr, false);
                   if (result) {
                     std::move(rollback).Cancel();
                     req_ptr->bytes_freed.fetch_add(candidate_bytes, std::memory_order_relaxed);
@@ -531,9 +469,7 @@ void downgrade_executor::processing_loop()
 
           if (req->satisfied.load()) break;
 
-          maybe_fail_stream_acquisition(stream_acquisition_site::pipeline_queue);
-          auto exc_stream = _stream_pool->acquire_stream(
-            cucascade::memory::exclusive_stream_pool::stream_acquire_policy::GROW);
+          maybe_fail_dispatch(dispatch_site::pipeline_queue);
           planned_bytes.fetch_add(candidate_bytes, std::memory_order_relaxed);
 
           _pool->dispatch(
@@ -542,7 +478,6 @@ void downgrade_executor::processing_loop()
              req_ptr    = req.get(),
              &res_mgr   = _reservation_manager,
              &targets   = target_spaces,
-             exc_stream = std::move(exc_stream),
              candidate_bytes,
              host_end_idx,
              &planned_bytes,
@@ -559,7 +494,7 @@ void downgrade_executor::processing_loop()
               };
               try {
                 auto result =
-                  cand->convert(targets, ::cuda::stream_ref{exc_stream.get()}, res_mgr, false);
+                  cand->convert(targets, res_mgr, false);
                 if (result) {
                   std::move(rollback).Cancel();
                   // A task may move only some of its source-space batches (the target filled up,
@@ -606,23 +541,6 @@ void downgrade_executor::processing_loop()
     // until it returns.
     _pool->wait_all();
     failed_pipeline_candidates.clear();
-
-    // === TIER 3: default-local fs_cache (HOST only, forced final pass) ===
-    // Only a known, still-unmet byte target justifies dropping subscribed cache warmth.
-    // All workers have settled, so the deficit reflects actual rather than planned releases.
-    if (!dispatch_error && _space_id.tier == sirius::accel::tier::HOST && _fs_cache &&
-        req->target_bytes.has_value() && !predicate_satisfied(req.get()) && !target_completed()) {
-      try {
-        auto const remaining =
-          *req->target_bytes - req->bytes_freed.load(std::memory_order_relaxed);
-        auto const freed = reclaim_fs_cache(cucascade::io::cache::reclaim_mode::forced, remaining);
-        req->bytes_freed.fetch_add(freed, std::memory_order_relaxed);
-        planned_bytes.fetch_add(freed, std::memory_order_relaxed);
-        predicate_satisfied(req.get());
-      } catch (...) {
-        dispatch_error = std::current_exception();
-      }
-    }
 
     if (req->is_monitor_request) {
       // Published before the in-flight flag clears, so the monitor reads this request's outcome.
@@ -725,31 +643,17 @@ void downgrade_executor::processing_loop()
   }
 }
 
-void downgrade_executor::maybe_fail_stream_acquisition(stream_acquisition_site site)
+void downgrade_executor::maybe_fail_dispatch(dispatch_site site)
 {
-  if (!_stream_acquisition_fault || _stream_acquisition_fault->site != site) { return; }
-  if (_stream_acquisition_fault->skip != 0) {
-    --_stream_acquisition_fault->skip;
+  if (!_dispatch_fault || _dispatch_fault->site != site) { return; }
+  if (_dispatch_fault->skip != 0) {
+    --_dispatch_fault->skip;
     return;
   }
-  auto fault = std::move(*_stream_acquisition_fault);
-  _stream_acquisition_fault.reset();
+  auto fault = std::move(*_dispatch_fault);
+  _dispatch_fault.reset();
   if (fault.before_failure) { fault.before_failure(); }
   std::rethrow_exception(fault.error);
-}
-
-std::size_t downgrade_executor::reclaim_fs_cache(cucascade::io::cache::reclaim_mode mode,
-                                                 std::size_t deficit)
-{
-  auto const numa       = _space_id.device_id;
-  auto const releasable = _fs_cache->releasable_bytes(numa);
-  if (releasable == 0) { return 0; }
-  auto const freed = _fs_cache->reclaim(mode, std::min(deficit, releasable), numa);
-  // Only the overflow above the reservation returns to this HOST space. The credit is an
-  // estimate: the snapshot is not coordinated with the cache's evictor, which can return the
-  // overflow first and leave this sweep freeing chunks inside the reservation that it still
-  // credits. An exact credit needs cuCascade to report the allocator's actual release.
-  return std::min(freed, releasable);
 }
 
 bool downgrade_executor::has_disk_tier() const
@@ -764,34 +668,23 @@ bool downgrade_executor::has_viable_downgrade_target() const
   // DISK is an effectively unbounded sink and a valid target for any source tier.
   if (has_disk_tier()) { return true; }
 
-  // HOST cache reclaim needs no DISK target, but chunks inside the prefetch reservation
-  // do not relieve pressure. Only overflow on this executor's NUMA space counts.
-  if (_space_id.tier == Tier::HOST) {
-    return _fs_cache && _fs_cache->releasable_bytes(_space_id.device_id) != 0;
-  }
+  // Without a disk tier, only a device source has a lower tier to downgrade to (HOST).
+  if (_space_id.tier != tier::DEVICE) { return false; }
 
-  // Without a disk tier, only a GPU source has a lower tier to downgrade to (HOST).
-  if (_space_id.tier != Tier::GPU) { return false; }
-
-  // GPU source, no disk: viable iff some HOST space can currently accept a reservation. Probe with
-  // exactly the operation a downgrade performs -- make_reservation_or_null of one chunk, released
-  // immediately (RAII). This is the ground truth: HOST reserve() is bounded by _allocated_bytes,
-  // which reflects BOTH live reservations AND already-stored downgraded data, so neither
-  // get_total_reserved_memory nor get_available_memory alone captures whether a downgrade can land.
-  // (The chunk-sized probe matches the chunked allocator's rounding; a sub-chunk request would
-  // succeed against a remainder that no real batch could use.)
-  for (const auto* hs : _reservation_manager.get_memory_spaces_for_tier(Tier::HOST)) {
+  // Device source, no disk: viable iff some HOST space can currently accept a reservation. Probe with
+  // exactly the operation a downgrade performs -- make_reservation_or_null of one block, released
+  // immediately (RAII). A sub-block request would succeed against a remainder that no real batch
+  // could use.
+  for (const auto* hs : _reservation_manager.get_memory_spaces_for_tier(tier::HOST)) {
     if (!hs) { continue; }
     // The manager owns these spaces mutably; the span just exposes them as const. make_reservation
     // mutates accounting, so we need a mutable handle.
     auto* host         = const_cast<sirius::accel::memory_space*>(hs);
-    size_t probe_bytes = 1;
-    if (const auto* chunked = host->get_chunked_resource_info()) {
-      probe_bytes = chunked->max_chunk_bytes();
-    }
-    // A chunk larger than this space's reservation limit can never be reserved (the HOST allocator
-    // throws on an over-limit request), so such a space cannot accept a downgrade -- skip it. The
-    // try/catch is belt-and-suspenders: this runs on the monitor thread, which must never throw.
+    auto const* pool         = host->get_host_block_pool();
+    size_t const probe_bytes = pool ? pool->block_size() : 1;
+    // A block larger than this space's reservation limit can never be reserved, so such a space
+    // cannot accept a downgrade -- skip it. This runs on the monitor thread, which must never
+    // throw.
     if (probe_bytes > host->get_max_memory()) { continue; }
     try {
       if (auto probe = host->make_reservation_or_null(probe_bytes)) { return true; }
@@ -809,12 +702,10 @@ void downgrade_executor::monitor_loop()
   // Monitor-thread-local; throttles the back-off warning to once per stall episode.
   bool backed_off = false;
 
-  // A HOST source can pass its viability check while a request frees nothing: without DISK it
-  // can only reclaim cache chunks, and every chunk above the reservation may be pinned by a
-  // reader or still loading; with DISK the pressure may be memory no request can move (a
-  // reservation, IO staging). Back off exponentially after such a request, from monitor_period
-  // up to a cap. This is a timer rather than a latch: a reader unpinning a chunk makes it
-  // reclaimable without changing anything the monitor can observe.
+  // A HOST source can pass its viability check while a request frees nothing: the pressure may be
+  // memory no request can move (a reservation, IO staging). Back off exponentially after such a
+  // request, from monitor_period up to a cap. This is a timer rather than a latch: a reservation
+  // being released makes room without changing anything the monitor can observe.
   bool const host_source = _space_id.tier == sirius::accel::tier::HOST;
   auto const backoff_cap = std::max(_config.monitor_period, std::chrono::milliseconds{1000});
   auto backoff           = std::chrono::milliseconds::zero();

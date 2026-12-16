@@ -330,7 +330,7 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan_set_operation_all(
   std::array<duckdb::unique_ptr<sirius::op::sirius_physical_operator>, 2> arms,
   duckdb::vector<sirius::logical_type> const& key_types,
   std::size_t estimated_cardinality,
-  sirius::op::gpu_replicate_impl::limits replicate_limits)
+  sirius::op::replicate_limits replicate_limits)
 {
   auto const tag_count = input_tags(op_type, 0).size();
   auto tagged_union =
