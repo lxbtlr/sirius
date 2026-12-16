@@ -19,9 +19,9 @@
 #include "pipeline/gpu_pipeline_task.hpp"
 
 #include <blockingconcurrentqueue.h>
-#include <cucascade/data/data_repository.hpp>
-#include <cucascade/memory/memory_reservation.hpp>
-#include <cucascade/memory/memory_space.hpp>
+#include "accel/data_repository.hpp"
+#include "accel/memory_reservation.hpp"
+#include "accel/memory_space.hpp"
 
 #include <chrono>
 

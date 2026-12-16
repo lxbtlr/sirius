@@ -24,10 +24,10 @@
 #include "pipeline/sirius_pipeline_task_states.hpp"
 #include "telemetry-bridge/gen/quent.hpp"
 
-#include <cucascade/data/data_batch.hpp>
-#include <cucascade/data/data_repository.hpp>
-#include <cucascade/data/data_repository_manager.hpp>
-#include <cucascade/memory/memory_reservation.hpp>
+#include "accel/data_batch.hpp"
+#include "accel/data_repository.hpp"
+#include "accel/repository_manager.hpp"
+#include "accel/memory_reservation.hpp"
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 
 #include <algorithm>
@@ -137,7 +137,7 @@ class gpu_pipeline_task_local_state : public sirius_pipeline_task_local_state {
    * execution.
    */
   [[nodiscard]] std::size_t get_estimated_bytes_to_materialize_input(
-    const cucascade::memory::memory_space* target_space) const;
+    const sirius::accel::memory_space* target_space) const;
 
  private:
   std::optional<int> _preferred_device_id;  ///< Preferred GPU device based on data locality
@@ -165,7 +165,7 @@ class gpu_pipeline_task : public sirius_pipeline_itask {
    * @param global_state The global state shared across multiple tasks
    */
   gpu_pipeline_task(uint64_t task_id,
-                    std::vector<cucascade::shared_data_repository*> data_repos,
+                    std::vector<sirius::accel::data_repository*> data_repos,
                     std::unique_ptr<sirius_pipeline_task_local_state> local_state,
                     std::shared_ptr<sirius_pipeline_task_global_state> global_state);
 
@@ -174,9 +174,8 @@ class gpu_pipeline_task : public sirius_pipeline_itask {
   /**
    * @brief Method to actually execute the task
    *
-   * @param stream CUDA stream used for device memory operations and kernel launches
    */
-  void execute(::cuda::stream_ref stream) override;
+  void execute() override;
 
   /**
    * @brief Get the preferred GPU device ID for this task.
@@ -241,10 +240,9 @@ class gpu_pipeline_task : public sirius_pipeline_itask {
    *
    * Executes the GPU pipeline on the input batches and returns the computed results.
    *
-   * @param stream CUDA stream used for device memory operations and kernel launches
-   * @return std::vector<std::shared_ptr<cucascade::data_batch>> The computed output batches
+   * @return std::vector<std::shared_ptr<sirius::accel::data_batch>> The computed output batches
    */
-  std::unique_ptr<op::operator_data> compute_task(::cuda::stream_ref stream) override;
+  std::unique_ptr<op::operator_data> compute_task() override;
 
   /**
    * @brief Publish the computed output batches to data repositories.
@@ -253,20 +251,18 @@ class gpu_pipeline_task : public sirius_pipeline_itask {
    *
    * @param output_batches The data batches to publish
    */
-  void publish_output(op::operator_data& output_batches, ::cuda::stream_ref stream) override;
+  void publish_output(op::operator_data& output_batches) override;
 
   /// Restore the sink's deferred input, if it carries a port directive.
   ///
   /// Split out from @ref publish_output so the caller can bound the OOM-reschedule window to the
   /// restoration alone: a sink publishes incrementally, so an OOM inside sink() has already
   /// committed batches and replaying its input would duplicate them.
-  std::unique_ptr<op::operator_data> materialize_sink_input(op::operator_data& output_data,
-                                                            ::cuda::stream_ref stream);
+  std::unique_ptr<op::operator_data> materialize_sink_input(op::operator_data& output_data);
 
   /// Publish @p materialized (or @p output_batches when there was nothing to restore) to the sink.
   void publish_output(op::operator_data& output_batches,
-                      op::operator_data* materialized,
-                      ::cuda::stream_ref stream);
+                      op::operator_data* materialized);
 
   /**
    * @brief Get the input size for this task
@@ -276,7 +272,7 @@ class gpu_pipeline_task : public sirius_pipeline_itask {
   std::size_t get_input_size() const;
 
   [[nodiscard]] pipeline::reservation_size_info get_estimated_reservation_size_info(
-    const cucascade::memory::memory_space* target_space) const override;
+    const sirius::accel::memory_space* target_space) const override;
 
   /// @brief Get the output consumer operators for this task.
   std::vector<op::sirius_physical_operator*> get_output_consumers() override;
@@ -286,7 +282,7 @@ class gpu_pipeline_task : public sirius_pipeline_itask {
    *
    * Used by the executor to create a rescheduled task with the same output destinations.
    */
-  [[nodiscard]] const std::vector<cucascade::shared_data_repository*>& get_data_repos()
+  [[nodiscard]] const std::vector<sirius::accel::data_repository*>& get_data_repos()
     const noexcept
   {
     return _data_repos;
@@ -316,13 +312,13 @@ class gpu_pipeline_task : public sirius_pipeline_itask {
     uint64_t task_id, std::unique_ptr<sirius_pipeline_task_local_state> local_state);
 
  private:
-  std::vector<cucascade::shared_data_repository*> _data_repos;
+  std::vector<sirius::accel::data_repository*> _data_repos;
   cucascade::memory::reservation_aware_resource_adaptor* _allocator = nullptr;
   /// Non-owning subscription ledger: the input data_batches this task subscribed to in its
   /// constructor so that the downgrade_executor can know that the data_baches are in a task.
   /// weak_ptr so that memory can be released as soon as the last owner drops.
   /// This is used in the destructor to unsubscribe.
-  std::vector<std::weak_ptr<cucascade::data_batch>> _subscribed_batches;
+  std::vector<std::weak_ptr<sirius::accel::data_batch>> _subscribed_batches;
   /// MemorySpace used by the task reservation (nil id = none).
   quent::Uuid _reservation_memory_resource_id{quent::nil_uuid()};
   uint64_t _reservation_bytes = 0;

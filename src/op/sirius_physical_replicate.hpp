@@ -72,8 +72,7 @@ class sirius_physical_replicate : public sirius_physical_operator {
 
   std::string params_to_string() const override;
 
-  std::unique_ptr<operator_data> execute(const operator_data& input_data,
-                                         ::cuda::stream_ref stream) override;
+  std::unique_ptr<operator_data> execute(const operator_data& input_data) override;
 
  private:
   gpu_replicate_impl::limits _output_limits;  ///< Caps on each output batch.

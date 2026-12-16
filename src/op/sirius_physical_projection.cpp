@@ -26,7 +26,7 @@
 
 #include <cuda_runtime.h>
 
-#include <cucascade/data/data_batch.hpp>
+#include "accel/data_batch.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -63,8 +63,7 @@ sirius_physical_projection::sirius_physical_projection(
   }
 }
 
-std::unique_ptr<operator_data> sirius_physical_projection::execute(const operator_data& input_data,
-                                                                   ::cuda::stream_ref stream)
+std::unique_ptr<operator_data> sirius_physical_projection::execute(const operator_data& input_data)
 {
   nvtx_scoped_range nvtx_range{"sirius_physical_projection::execute"};
   auto& input = dynamic_cast<const pipelineable_operator_data&>(input_data);
@@ -99,14 +98,13 @@ std::unique_ptr<operator_data> sirius_physical_projection::execute(const operato
   if (!all_passthrough) {
     evaluator.emplace(evaluated_exprs,
                       cudf::get_current_device_resource_ref(),
-                      stream,
                       expression_policy(),
                       expression_evaluator::default_min_ast_size,
                       like_swar_fastpath_enabled(),
                       expression_caches());
   }
 
-  std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
+  std::vector<std::shared_ptr<sirius::accel::data_batch>> output_batches;
   output_batches.reserve(input_batches.size());
 
   for (auto& input_ro : input_batches) {
@@ -117,7 +115,7 @@ std::unique_ptr<operator_data> sirius_physical_projection::execute(const operato
     if (all_evaluated) {
       auto projected_table = evaluator->evaluate(input_view);
       output_batches.push_back(
-        sirius::make_data_batch(std::move(projected_table), mem, stream, batch_telemetry()));
+        sirius::make_data_batch(std::move(projected_table), mem, batch_telemetry()));
       continue;
     }
 
@@ -137,7 +135,7 @@ std::unique_ptr<operator_data> sirius_physical_projection::execute(const operato
       // Owner = the input read-only lock: keeps the source columns alive AND pinned read-only for
       // the output batch's lifetime, so the view can never be freed/downgraded out from under us.
       output_batches.push_back(sirius::make_data_batch_from_view(
-        out_view, std::move(input_ro), referenced_bytes, mem, stream, batch_telemetry()));
+        out_view, std::move(input_ro), referenced_bytes, mem, batch_telemetry()));
       continue;
     }
 
@@ -174,11 +172,11 @@ std::unique_ptr<operator_data> sirius_physical_projection::execute(const operato
     // owns the columns after the move.
     struct projection_owner {
       std::shared_ptr<cudf::table> evaluated;
-      cucascade::read_only_data_batch input_lock;
+      sirius::accel::read_only_data_batch input_lock;
     };
     projection_owner owner{std::move(evaluated), std::move(input_ro)};
     output_batches.push_back(sirius::make_data_batch_from_view(
-      out_view, std::move(owner), referenced_bytes, mem, stream, batch_telemetry()));
+      out_view, std::move(owner), referenced_bytes, mem, batch_telemetry()));
   }
   return std::make_unique<pipelineable_operator_data>(output_batches, input.get_position());
 }

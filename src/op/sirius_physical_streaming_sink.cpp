@@ -22,7 +22,7 @@
 #include "pipeline/sirius_pipeline.hpp"
 #include "sirius/exception.hpp"
 
-#include <cucascade/data/data_batch.hpp>
+#include "accel/data_batch.hpp"
 
 #include <exception>
 #include <set>
@@ -50,7 +50,7 @@ void poison_refused_output(exec::batch_stream& output, std::size_t index)
 sirius_physical_streaming_sink::sirius_physical_streaming_sink(
   duckdb::vector<sirius::logical_type> types,
   std::size_t estimated_cardinality,
-  std::shared_ptr<cucascade::shared_data_repository> output_repository)
+  std::shared_ptr<sirius::accel::data_repository> output_repository)
   : sirius_physical_operator(
       SiriusPhysicalOperatorType::STREAMING_SINK, std::move(types), estimated_cardinality)
 {
@@ -65,7 +65,7 @@ sirius_physical_streaming_sink::sirius_physical_streaming_sink(
 sirius_physical_streaming_sink::sirius_physical_streaming_sink(
   duckdb::vector<sirius::logical_type> types,
   std::size_t estimated_cardinality,
-  std::vector<std::shared_ptr<cucascade::shared_data_repository>> output_repositories,
+  std::vector<std::shared_ptr<sirius::accel::data_repository>> output_repositories,
   partition_spec spec)
   : sirius_physical_operator(
       SiriusPhysicalOperatorType::STREAMING_SINK, std::move(types), estimated_cardinality),
@@ -118,15 +118,14 @@ sirius_physical_streaming_sink::sirius_physical_streaming_sink(
 }
 
 std::unique_ptr<operator_data> sirius_physical_streaming_sink::execute(
-  const operator_data& input_data, ::cuda::stream_ref /*stream*/)
+  const operator_data& input_data)
 {
   // Match RESULT_COLLECTOR: return batches for sink().
   return std::make_unique<pipelineable_operator_data>(
     dynamic_cast<const pipelineable_operator_data&>(input_data).get_data_batches());
 }
 
-void sirius_physical_streaming_sink::sink(const operator_data& input_data,
-                                          ::cuda::stream_ref stream)
+void sirius_physical_streaming_sink::sink(const operator_data& input_data)
 {
   const auto& input = dynamic_cast<const pipelineable_operator_data&>(input_data);
 
@@ -151,7 +150,6 @@ void sirius_physical_streaming_sink::sink(const operator_data& input_data,
         const auto clone_batch_id = sirius::get_next_batch_id();
         auto copy                 = read_only[b].clone(
           clone_batch_id,
-          stream,
           telemetry::quent_data_batch_probe::create(batch_telemetry(), clone_batch_id));
         if (!_outputs[i]->push(std::move(copy))) { poison_refused_output(*_outputs[i], i); }
       }
@@ -173,7 +171,6 @@ void sirius_physical_streaming_sink::sink(const operator_data& input_data,
                                                      _spec.key_columns,
                                                      _spec.key_cast_types,
                                                      num_partitions,
-                                                     stream,
                                                      *space,
                                                      batch_telemetry(),
                                                      cudf::DEFAULT_HASH_SEED,
@@ -234,7 +231,7 @@ void sirius_physical_streaming_sink::validate_index(std::size_t index) const
   }
 }
 
-std::optional<std::shared_ptr<cucascade::data_batch>> sirius_physical_streaming_sink::pull(
+std::optional<std::shared_ptr<sirius::accel::data_batch>> sirius_physical_streaming_sink::pull(
   std::size_t index)
 {
   validate_index(index);

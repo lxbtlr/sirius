@@ -20,7 +20,7 @@
 #include "op/scan/table_scan/scan_contract.hpp"
 #include "op/sirius_physical_operator.hpp"
 
-#include <cucascade/data/data_repository.hpp>
+#include "accel/data_repository.hpp"
 
 #include <cstdint>
 #include <exception>
@@ -46,7 +46,7 @@ class sirius_physical_streaming_source : public sirius_physical_operator {
   sirius_physical_streaming_source(
     duckdb::vector<sirius::logical_type> types,
     std::size_t estimated_cardinality,
-    std::shared_ptr<cucascade::shared_data_repository> input_repository,
+    std::shared_ptr<sirius::accel::data_repository> input_repository,
     std::set<exec::sender_id_t> expected_senders,
     std::shared_ptr<sirius::transparent::read_view_registry> read_views = nullptr,
     scan::scan_contract_id contract_id                                  = 0);
@@ -91,7 +91,7 @@ class sirius_physical_streaming_source : public sirius_physical_operator {
   // -----------------------------------------------------------------------
 
   /// @return false if terminal (S1). Ignoring the return silently drops the batch.
-  [[nodiscard]] bool push(std::shared_ptr<cucascade::data_batch> batch);
+  [[nodiscard]] bool push(std::shared_ptr<sirius::accel::data_batch> batch);
 
   /// Sender-set EOS: idempotent per sender.
   /// @throws sirius::invalid_input_exception when `sender` is not expected.
@@ -125,8 +125,7 @@ class sirius_physical_streaming_source : public sirius_physical_operator {
   // -----------------------------------------------------------------------
 
   /// Pass-through: batches are already materialized.
-  std::unique_ptr<operator_data> execute(const operator_data& input,
-                                         ::cuda::stream_ref stream) override;
+  std::unique_ptr<operator_data> execute(const operator_data& input) override;
 
   /// Pass-through: return input bytes so the default 2× heuristic does not over-reserve.
   [[nodiscard]] std::size_t no_history_peak_memory_estimate(

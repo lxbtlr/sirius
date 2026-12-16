@@ -625,7 +625,7 @@ void dump_plan_replay_policy(std::ostringstream& out, pipeline_conversion_result
   out << "plan_cpu_replay=" << (s3 || stream || incomplete ? "forbidden" : "permitted") << " veto=";
   if (!s3 && !stream && !incomplete) out << "none";
   if (s3) out << "s3";
-  if (stream) out << (s3 ? ",stream" : "stream");
+  if () out << (s3 ? ",stream" : "stream");
   if (incomplete) out << (s3 || stream ? ",incomplete" : "incomplete");
   out << " scope=gpu_plan\n";
 }

@@ -109,7 +109,7 @@ std::uint64_t gpu_memory_budget(duckdb::ClientContext& context)
   if (!runtime) { return 0; }
   std::uint64_t budget = 0;
   for (auto const& space : runtime->get_config().get_memory_space_configs()) {
-    auto const* gpu = std::get_if<cucascade::memory::gpu_memory_space_config>(&space);
+    auto const* gpu = std::get_if<sirius::accel::device_memory_space_config>(&space);
     if (gpu == nullptr || gpu->memory_capacity == 0) { continue; }
     std::uint64_t const threshold = gpu->downgrade_trigger_threshold();
     budget                        = budget == 0 ? threshold : std::min(budget, threshold);

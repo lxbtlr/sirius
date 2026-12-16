@@ -38,7 +38,7 @@ sirius_physical_concat::sirius_physical_concat(duckdb::vector<sirius::logical_ty
 }
 
 std::optional<std::vector<uint64_t>> sirius_physical_concat::plan_pull_for_partition(
-  ::cucascade::shared_data_repository& repo,
+  ::sirius::accel::data_repository& repo,
   std::size_t partition_idx,
   bool pipeline_finished) const
 {
@@ -136,7 +136,7 @@ std::unique_ptr<operator_data> sirius_physical_concat::get_next_task_input_data(
     auto plan = plan_pull_for_partition(*port_ptr->repo, i, pipeline_finished);
     if (!plan) { continue; }
     auto const placement = this->placement();
-    std::vector<std::shared_ptr<::cucascade::data_batch>> input_batch;
+    std::vector<std::shared_ptr<::sirius::accel::data_batch>> input_batch;
     input_batch.reserve(plan->size());
     _input_claimed = true;
     for (auto const batch_id : *plan) {
@@ -150,8 +150,7 @@ std::unique_ptr<operator_data> sirius_physical_concat::get_next_task_input_data(
   return nullptr;
 }
 
-std::unique_ptr<operator_data> sirius_physical_concat::execute(const operator_data& input_data,
-                                                               ::cuda::stream_ref stream)
+std::unique_ptr<operator_data> sirius_physical_concat::execute(const operator_data& input_data)
 {
   nvtx_scoped_range nvtx_range{"sirius_physical_concat::execute"};
   auto partitioned_input_data = dynamic_cast<const partitioned_operator_data*>(&input_data);
@@ -170,10 +169,10 @@ std::unique_ptr<operator_data> sirius_physical_concat::execute(const operator_da
   auto const placement = this->placement();
   if (input_batches.empty()) {
     return std::make_unique<partitioned_operator_data>(
-      std::vector<std::shared_ptr<cucascade::data_batch>>{}, partition_idx, *placement);
+      std::vector<std::shared_ptr<sirius::accel::data_batch>>{}, partition_idx, *placement);
   }
 
-  cucascade::memory::memory_space* space = input_batches[0].get_memory_space();
+  sirius::accel::memory_space* space = input_batches[0].get_memory_space();
   if (space == nullptr) { throw std::runtime_error("sirius_physical_concat: space is nullptr"); }
   // Validate the actual GPU tables even when callers supply plain partitioned_operator_data
   // or a representation had no row-count metadata during group selection.
@@ -189,19 +188,19 @@ std::unique_ptr<operator_data> sirius_physical_concat::execute(const operator_da
     }
     rows += batch_rows;
   }
-  std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
+  std::vector<std::shared_ptr<sirius::accel::data_batch>> output_batches;
   output_batches.reserve(1);
   if (input_batches.size() == 1) {
     // Forward the owned input batch (idle at park); no read lock carried.
     output_batches.push_back(partitioned_input_data->get_data_batches()[0]);
   } else {
-    auto merged_batch = gpu_merge_impl::concat(input_batches, stream, *space, batch_telemetry());
+    auto merged_batch = gpu_merge_impl::concat(input_batches, *space, batch_telemetry());
     output_batches.push_back(std::move(merged_batch));
   }
   return std::make_unique<partitioned_operator_data>(output_batches, partition_idx, *placement);
 }
 
-void sirius_physical_concat::sink(const operator_data& output_data, ::cuda::stream_ref stream)
+void sirius_physical_concat::sink(const operator_data& output_data)
 {
   nvtx_scoped_range nvtx_range{"sirius_physical_concat::sink"};
   auto partitioned_output_data = dynamic_cast<const partitioned_operator_data*>(&output_data);

@@ -102,7 +102,7 @@ const stream_session::sink_output& stream_session::resolve_sink(stream_id_t id) 
   return it->second;
 }
 
-bool stream_session::push(stream_id_t id, std::shared_ptr<cucascade::data_batch> batch)
+bool stream_session::push(stream_id_t id, std::shared_ptr<sirius::accel::data_batch> batch)
 {
   return resolve_source(id).push(std::move(batch));
 }
@@ -117,7 +117,7 @@ bool stream_session::input_closed(stream_id_t id) const
   return resolve_source(id).stream().terminal();
 }
 
-std::optional<std::shared_ptr<cucascade::data_batch>> stream_session::pull(stream_id_t id)
+std::optional<std::shared_ptr<sirius::accel::data_batch>> stream_session::pull(stream_id_t id)
 {
   const auto& out = resolve_sink(id);
   return out.sink->pull(out.partition);

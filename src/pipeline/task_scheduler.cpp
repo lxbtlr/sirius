@@ -21,7 +21,7 @@
 #include "exec/config.hpp"
 #include "exec/multi_index_priority_queue.hpp"
 #include "log/logging.hpp"
-#include "memory/sirius_memory_reservation_manager.hpp"
+#include "accel/reservation_manager.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "pipeline/gpu_pipeline_executor.hpp"
 #include "pipeline/gpu_pipeline_task.hpp"
@@ -33,9 +33,9 @@
 #include "telemetry/telemetry_context.hpp"
 #include "transparent/replay_admission.hpp"
 
-#include <cucascade/memory/common.hpp>
-#include <cucascade/memory/memory_reservation.hpp>
-#include <cucascade/memory/memory_space.hpp>
+#include "accel/tier.hpp"
+#include "accel/memory_reservation.hpp"
+#include "accel/memory_space.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -63,7 +63,7 @@ std::vector<int> gpu_executor_cpu_affinity(std::vector<int> const& local_cores,
 task_scheduler::task_scheduler(
   sirius::exec::query_lifecycle_registry& lifecycle,
   const exec::thread_pool_config& gpu_executor_config,
-  sirius::memory::sirius_memory_reservation_manager& mem_mgr,
+  sirius::accel::reservation_manager& mem_mgr,
   std::shared_ptr<const telemetry::telemetry_context> telemetry_context,
   const cucascade::memory::system_topology_info* sys_topology,
   const std::vector<std::unique_ptr<sirius::parallel::downgrade_executor>>* downgrade_executors)
@@ -85,7 +85,7 @@ task_scheduler::task_scheduler(
   // that is already in _ready_devices.
   _self_publisher.emplace(_task_request_channel.make_publisher());
 
-  auto gpu_spaces = mem_mgr.get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+  auto gpu_spaces = mem_mgr.get_memory_spaces_for_tier(sirius::accel::tier::DEVICE);
   // Initialize GPU pipeline executors for each available GPU
   for (auto* space : gpu_spaces) {
     auto config   = gpu_executor_config;
@@ -120,7 +120,7 @@ task_scheduler::task_scheduler(
       device_id,
       std::make_unique<gpu_pipeline_executor>(lifecycle,
                                               config,
-                                              const_cast<cucascade::memory::memory_space*>(space),
+                                              const_cast<sirius::accel::memory_space*>(space),
                                               _task_request_channel.make_publisher(),
                                               dg_exec,
                                               _telemetry_context));

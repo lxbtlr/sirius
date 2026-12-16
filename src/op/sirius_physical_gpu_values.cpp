@@ -35,7 +35,7 @@
 
 #include <cuda/stream>
 
-#include <cucascade/memory/memory_space.hpp>
+#include "accel/memory_space.hpp"
 #include <duckdb/common/types/data_chunk.hpp>
 #include <duckdb/common/types/validity_mask.hpp>
 #include <duckdb/common/types/vector.hpp>
@@ -54,35 +54,33 @@ namespace {
 // Empty Parquet sources carry the exact bound schema in an owned empty collection.
 // Unlike flat Sirius types, this retains every nested child without reading a footer.
 std::unique_ptr<cudf::column> empty_bound_column(duckdb::LogicalType const& type,
-                                                 ::cuda::stream_ref stream,
                                                  rmm::device_async_resource_ref mr)
 {
   using id = duckdb::LogicalTypeId;
   if (type.id() == id::VARCHAR) {
     // Keep an offsets child even for zero strings: nested host-result conversion
     // visits this schema, while make_empty_column(STRING) is childless.
-    cudf::numeric_scalar<int32_t> zero(0, true, stream, mr);
+    cudf::numeric_scalar<int32_t> zero(0, true, mr);
     std::vector<std::unique_ptr<cudf::column>> children;
-    children.push_back(cudf::make_column_from_scalar(zero, 1, stream, mr));
+    children.push_back(cudf::make_column_from_scalar(zero, 1, mr));
     return std::make_unique<cudf::column>(
       cudf::data_type{cudf::type_id::STRING},
       0,
-      make_column_data_buffer(0, stream, mr),
-      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+      make_column_data_buffer(0, mr),
+      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, mr),
       0,
       std::move(children));
   }
   if (type.id() == id::STRUCT) {
     std::vector<std::unique_ptr<cudf::column>> children;
     for (auto const& [name, child] : duckdb::StructType::GetChildTypes(type)) {
-      children.push_back(empty_bound_column(child, stream, mr));
+      children.push_back(empty_bound_column(child, mr));
     }
     return cudf::make_structs_column(
       0,
       std::move(children),
       0,
-      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
-      stream,
+      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, mr),
       mr);
   }
   if (type.id() == id::LIST || type.id() == id::ARRAY || type.id() == id::MAP) {
@@ -92,15 +90,15 @@ std::unique_ptr<cudf::column> empty_bound_column(duckdb::LogicalType const& type
         ? duckdb::LogicalType::STRUCT(
             {{"key", duckdb::MapType::KeyType(type)}, {"value", duckdb::MapType::ValueType(type)}})
         : duckdb::ListType::GetChildType(type);
-    auto child = empty_bound_column(child_type, stream, mr);
-    cudf::numeric_scalar<int32_t> zero(0, true, stream, mr);
-    auto offsets = cudf::make_column_from_scalar(zero, 1, stream, mr);
+    auto child = empty_bound_column(child_type, mr);
+    cudf::numeric_scalar<int32_t> zero(0, true, mr);
+    auto offsets = cudf::make_column_from_scalar(zero, 1, mr);
     return cudf::make_lists_column(
       0,
       std::move(offsets),
       std::move(child),
       0,
-      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
+      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, mr));
   }
   return cudf::make_empty_column(sirius::require_cudf_type(sirius::from_duckdb(type)));
 }
@@ -201,10 +199,9 @@ void stage_null_row(column_staging& s, const sirius::logical_type& type)
 
 column_data_buffer to_device(const void* host_data,
                              std::size_t bytes,
-                             ::cuda::stream_ref stream,
                              rmm::device_async_resource_ref mr)
 {
-  auto buf = make_column_data_buffer(bytes, stream, mr);
+  auto buf = make_column_data_buffer(bytes, mr);
   if (bytes > 0) {
     CUDF_CUDA_TRY(
       cudaMemcpyAsync(buf.data(), host_data, bytes, cudaMemcpyHostToDevice, stream.get()));
@@ -215,12 +212,11 @@ column_data_buffer to_device(const void* host_data,
 std::unique_ptr<cudf::column> make_device_column(const column_staging& s,
                                                  const sirius::logical_type& type,
                                                  cudf::size_type num_rows,
-                                                 ::cuda::stream_ref stream,
                                                  rmm::device_async_resource_ref mr)
 {
-  auto null_mask = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto null_mask = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, mr);
   if (s.null_count > 0) {
-    null_mask = cudf::create_null_mask(num_rows, cudf::mask_state::UNINITIALIZED, stream, mr);
+    null_mask = cudf::create_null_mask(num_rows, cudf::mask_state::UNINITIALIZED, mr);
     CUDF_CUDA_TRY(cudaMemcpyAsync(null_mask.data(),
                                   s.mask_words.data(),
                                   s.mask_words.size() * sizeof(cudf::bitmask_type),
@@ -232,13 +228,13 @@ std::unique_ptr<cudf::column> make_device_column(const column_staging& s,
     auto offsets_col = std::make_unique<cudf::column>(
       cudf::data_type{cudf::type_id::INT32},
       num_rows + 1,
-      to_device(s.offsets.data(), s.offsets.size() * sizeof(int32_t), stream, mr),
-      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+      to_device(s.offsets.data(), s.offsets.size() * sizeof(int32_t), mr),
+      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, mr),
       0);
     return cudf::make_strings_column(
       num_rows,
       std::move(offsets_col),
-      strings_data_buffer(to_device(s.chars.data(), s.chars.size(), stream, mr)),
+      strings_data_buffer(to_device(s.chars.data(), s.chars.size(), mr)),
       s.null_count,
       std::move(null_mask));
   }
@@ -246,7 +242,7 @@ std::unique_ptr<cudf::column> make_device_column(const column_staging& s,
   return std::make_unique<cudf::column>(
     sirius::require_cudf_type(type),
     num_rows,
-    to_device(s.fixed_data.data(), s.fixed_data.size(), stream, mr),
+    to_device(s.fixed_data.data(), s.fixed_data.size(), mr),
     std::move(null_mask),
     s.null_count);
 }
@@ -254,13 +250,12 @@ std::unique_ptr<cudf::column> make_device_column(const column_staging& s,
 std::unique_ptr<cudf::table> staging_to_table(const std::vector<column_staging>& staging,
                                               const duckdb::vector<sirius::logical_type>& types,
                                               cudf::size_type num_rows,
-                                              ::cuda::stream_ref stream,
                                               rmm::device_async_resource_ref mr)
 {
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.reserve(staging.size());
   for (size_t c = 0; c < staging.size(); c++) {
-    columns.push_back(make_device_column(staging[c], types[c], num_rows, stream, mr));
+    columns.push_back(make_device_column(staging[c], types[c], num_rows, mr));
   }
   // The host staging vectors are destroyed when this call chain returns;
   // the async H2D copies above must complete before then.
@@ -272,12 +267,11 @@ std::unique_ptr<cudf::table> staging_to_table(const std::vector<column_staging>&
 /// zero-column DuckDB source needs a private sentinel column. Downstream
 /// operators use only num_rows() and never expose the sentinel in their output.
 std::unique_ptr<cudf::table> make_row_count_sentinel_table(cudf::size_type num_rows,
-                                                           ::cuda::stream_ref stream,
                                                            rmm::device_async_resource_ref mr)
 {
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.push_back(cudf::make_fixed_width_column(
-    cudf::data_type{cudf::type_id::INT8}, num_rows, cudf::mask_state::ALL_NULL, stream, mr));
+    cudf::data_type{cudf::type_id::INT8}, num_rows, cudf::mask_state::ALL_NULL, mr));
   return std::make_unique<cudf::table>(std::move(columns));
 }
 
@@ -331,8 +325,7 @@ std::unique_ptr<operator_data> sirius_physical_gpu_values::get_next_task_input_d
 //===----------------------------------------------------------------------===//
 // Execution
 //===----------------------------------------------------------------------===//
-std::unique_ptr<operator_data> sirius_physical_gpu_values::execute(const operator_data& input_data,
-                                                                   ::cuda::stream_ref stream)
+std::unique_ptr<operator_data> sirius_physical_gpu_values::execute(const operator_data& input_data)
 {
   nvtx_scoped_range nvtx_range{"sirius_physical_gpu_values::execute"};
 
@@ -360,7 +353,7 @@ std::unique_ptr<operator_data> sirius_physical_gpu_values::execute(const operato
       // zero output columns (for example COUNT(*) over VALUES). Preserve its
       // cardinality with the same private sentinel used by a zero-column
       // DUMMY_SCAN.
-      output_table = make_row_count_sentinel_table(total_rows, stream, mr);
+      output_table = make_row_count_sentinel_table(total_rows, mr);
     } else {
       std::vector<column_staging> staging(types.size());
       for (size_t c = 0; c < types.size(); c++) {
@@ -388,7 +381,7 @@ std::unique_ptr<operator_data> sirius_physical_gpu_values::execute(const operato
         throw std::runtime_error(
           "[sirius_physical_gpu_values] collection scan row count does not match Count()");
       }
-      output_table = staging_to_table(staging, types, total_rows, stream, mr);
+      output_table = staging_to_table(staging, types, total_rows, mr);
     }
   } else if (_produce_single_row) {
     // DUMMY_SCAN: one all-null row. A 0-output-column DUMMY_SCAN (e.g.
@@ -397,14 +390,14 @@ std::unique_ptr<operator_data> sirius_physical_gpu_values::execute(const operato
     // num_rows() and never the sentinel values, and projection output
     // contains only the evaluated expression columns.
     if (types.empty()) {
-      output_table = make_row_count_sentinel_table(1, stream, mr);
+      output_table = make_row_count_sentinel_table(1, mr);
     } else {
       std::vector<column_staging> staging(types.size());
       for (size_t c = 0; c < types.size(); c++) {
         init_staging(staging[c], types[c], 1);
         stage_null_row(staging[c], types[c]);
       }
-      output_table = staging_to_table(staging, types, 1, stream, mr);
+      output_table = staging_to_table(staging, types, 1, mr);
     }
   } else {
     // EMPTY_RESULT (or an empty collection): 0-row table with the declared
@@ -425,7 +418,7 @@ std::unique_ptr<operator_data> sirius_physical_gpu_values::execute(const operato
                               get_physical_types()[i].id() != cudf::type_id::STRING &&
                               get_physical_types()[i].id() != cudf::type_id::DICTIONARY32
                             ? cudf::make_empty_column(get_physical_types()[i])
-                            : empty_bound_column(schema[i], stream, mr));
+                            : empty_bound_column(schema[i], mr));
       }
       output_table = std::make_unique<cudf::table>(std::move(columns));
     } else {
@@ -435,8 +428,8 @@ std::unique_ptr<operator_data> sirius_physical_gpu_values::execute(const operato
   }
 
   auto batch =
-    sirius::make_data_batch(std::move(output_table), *mem_space, stream, batch_telemetry());
-  std::vector<std::shared_ptr<::cucascade::data_batch>> batches{std::move(batch)};
+    sirius::make_data_batch(std::move(output_table), *mem_space, batch_telemetry());
+  std::vector<std::shared_ptr<::sirius::accel::data_batch>> batches{std::move(batch)};
   return std::make_unique<pipelineable_operator_data>(std::move(batches));
 }
 

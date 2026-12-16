@@ -69,8 +69,7 @@ class sirius_physical_filter : public sirius_physical_operator {
   bool is_filter_set{false};
 
   /// @brief Execute the filter operator on the given input data.
-  std::unique_ptr<operator_data> execute(const operator_data& input_data,
-                                         ::cuda::stream_ref stream) override;
+  std::unique_ptr<operator_data> execute(const operator_data& input_data) override;
 };
 
 }  // namespace op

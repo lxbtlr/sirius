@@ -1446,7 +1446,7 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
   if (!physical_types.empty() && physical_types.size() == node->types.size()) {
     node->set_physical_types(std::move(physical_types));
     node->sidecar_from_gpu_tier_pin =
-      pinned != nullptr && pinned->tier == cucascade::memory::Tier::GPU;
+      pinned != nullptr && pinned->tier == sirius::accel::tier::DEVICE;
     node->sidecar_from_source_dictionaries = source_dictionary_sidecar;
     if (sirius_state) {
       sirius_state->get_event_publisher().publish_compressed_materialization(

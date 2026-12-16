@@ -152,8 +152,7 @@ class sirius_physical_grouped_aggregate_merge : public sirius_physical_partition
   //! Decide the partition count for the upstream PARTITION operator that feeds this merge
   partition_strategy get_partition_strategy(const partition_sizing_input& in);
 
-  std::unique_ptr<operator_data> execute(const operator_data& input_data,
-                                         ::cuda::stream_ref stream) override;
+  std::unique_ptr<operator_data> execute(const operator_data& input_data) override;
 
  private:
   /// Consumer-owned sizing target; batch-only receivers have no sizing configuration.

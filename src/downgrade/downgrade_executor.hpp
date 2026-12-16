@@ -22,13 +22,13 @@
 #include "exec/interruptible_mpmc.hpp"
 #include "exec/multi_index_priority_queue.hpp"
 #include "exec/query_lifecycle_registry.hpp"
-#include "memory/sirius_memory_reservation_manager.hpp"
+#include "accel/reservation_manager.hpp"
 #include "parallel/task.hpp"
 
-#include <cucascade/data/data_repository.hpp>
-#include <cucascade/data/data_repository_manager.hpp>
-#include <cucascade/memory/memory_reservation.hpp>
-#include <cucascade/memory/memory_space.hpp>
+#include "accel/data_repository.hpp"
+#include "accel/repository_manager.hpp"
+#include "accel/memory_reservation.hpp"
+#include "accel/memory_space.hpp"
 #include <cucascade/memory/stream_pool.hpp>
 
 #include <atomic>
@@ -105,9 +105,9 @@ class downgrade_executor {
     sirius::exec::query_lifecycle_registry& lifecycle,
     exec::downgrade_executor_config config,
     sirius::data::data_repository_manager_registry& data_repo_registry,
-    cucascade::memory::memory_space_id space_id,
-    cucascade::memory::memory_space* memory_space,
-    sirius::memory::sirius_memory_reservation_manager& reservation_manager,
+    sirius::accel::memory_space_id space_id,
+    sirius::accel::memory_space* memory_space,
+    sirius::accel::reservation_manager& reservation_manager,
     sirius::exec::multi_index_priority_queue<sirius::parallel::itask>* pipeline_task_queue =
       nullptr);
 
@@ -136,7 +136,7 @@ class downgrade_executor {
   /**
    * @brief Get the memory space this executor is responsible for.
    */
-  cucascade::memory::memory_space_id get_space_id() const { return _space_id; }
+  sirius::accel::memory_space_id get_space_id() const { return _space_id; }
 
   /**
    * @brief Asynchronously request GPU memory reclamation.
@@ -264,10 +264,10 @@ class downgrade_executor {
   /// Every in-flight query's repository manager. Memory pressure is a global condition, so
   /// spill candidates are drawn from across all live queries, not just one.
   sirius::data::data_repository_manager_registry& _data_repo_registry;
-  cucascade::memory::memory_space_id _space_id;
-  cucascade::memory::memory_space* _memory_space;
+  sirius::accel::memory_space_id _space_id;
+  sirius::accel::memory_space* _memory_space;
   std::string _source_label;
-  sirius::memory::sirius_memory_reservation_manager& _reservation_manager;
+  sirius::accel::reservation_manager& _reservation_manager;
   // Non-owning pointer into task_scheduler. SiriusContext stops this executor before destroying
   // the scheduler and its queue.
   sirius::exec::multi_index_priority_queue<sirius::parallel::itask>* _pipeline_task_queue{nullptr};

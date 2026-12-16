@@ -27,7 +27,7 @@
 #include "sirius_context.hpp"
 #include "transparent/parquet_footer_statistics.hpp"
 
-#include <cucascade/memory/memory_space.hpp>
+#include "accel/memory_space.hpp"
 #include <duckdb/common/column_index.hpp>
 #include <duckdb/common/error_data.hpp>
 #include <duckdb/common/exception.hpp>
@@ -296,7 +296,7 @@ std::vector<int> runtime_gpu_ids(duckdb::SiriusContext& runtime)
 {
   std::vector<int> gpu_ids;
   for (auto const* space :
-       runtime.get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU)) {
+       runtime.get_memory_manager().get_memory_spaces_for_tier(sirius::accel::tier::DEVICE)) {
     if (space != nullptr) { gpu_ids.push_back(space->get_device_id()); }
   }
   std::ranges::sort(gpu_ids);

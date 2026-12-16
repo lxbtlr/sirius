@@ -630,8 +630,8 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
   if (build_evidence) {
     auto& memory = sirius_context->get_memory_manager();
     // Without a GPU and a HOST memory space this join wires no filter.
-    if (!memory.get_memory_spaces_for_tier(cucascade::memory::Tier::GPU).empty() &&
-        !memory.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST).empty()) {
+    if (!memory.get_memory_spaces_for_tier(sirius::accel::tier::DEVICE).empty() &&
+        !memory.get_memory_spaces_for_tier(sirius::accel::tier::HOST).empty()) {
       own_targets = expected_probe_targets(op, *duckdb::query_operator_options(context));
     }
   }
@@ -740,9 +740,9 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
 
     // Resolve placements before registering any producer channel.
     auto& memory_manager  = sirius_context->get_memory_manager();
-    auto const gpu_spaces = memory_manager.get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+    auto const gpu_spaces = memory_manager.get_memory_spaces_for_tier(sirius::accel::tier::DEVICE);
     auto const host_spaces =
-      memory_manager.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+      memory_manager.get_memory_spaces_for_tier(sirius::accel::tier::HOST);
 
     // Only a single-column proof can establish per-key uniqueness; take one that is a build key.
     std::optional<std::size_t> build_side_unique_column;
@@ -942,7 +942,7 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
         auto const* host_space =
           local_host == host_spaces.end() ? host_spaces.front() : *local_host;
         auto* mutable_gpu_space =
-          memory_manager.get_memory_space(cucascade::memory::Tier::GPU, gpu_id);
+          memory_manager.get_memory_space(sirius::accel::tier::DEVICE, gpu_id);
         if (mutable_gpu_space == nullptr) {
           throw std::logic_error(
             "[sirius_plan_comparison_join] Dynamic-filter GPU space disappeared during "

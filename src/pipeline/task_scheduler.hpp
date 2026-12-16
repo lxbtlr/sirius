@@ -21,7 +21,7 @@
 #include "exec/config.hpp"
 #include "exec/multi_index_priority_queue.hpp"
 #include "exec/query_lifecycle_registry.hpp"
-#include "memory/sirius_memory_reservation_manager.hpp"
+#include "accel/reservation_manager.hpp"
 #include "parallel/task.hpp"
 #include "pipeline/completion_handler.hpp"
 #include "pipeline/gpu_pipeline_executor.hpp"
@@ -85,7 +85,7 @@ class task_scheduler {
    */
   explicit task_scheduler(sirius::exec::query_lifecycle_registry& lifecycle,
                           const exec::thread_pool_config& gpu_executor_config,
-                          sirius::memory::sirius_memory_reservation_manager& mem_mgr,
+                          sirius::accel::reservation_manager& mem_mgr,
                           std::shared_ptr<const telemetry::telemetry_context> telemetry_context,
                           const cucascade::memory::system_topology_info* sys_topology = nullptr,
                           const std::vector<std::unique_ptr<sirius::parallel::downgrade_executor>>*

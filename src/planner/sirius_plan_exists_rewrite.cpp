@@ -545,7 +545,7 @@ bool served_from_gpu_pin(duckdb::ClientContext& context, duckdb::LogicalGet cons
     if (files.empty()) { return false; }
     entry = scan_manager.find_pinned_entry_for_parquet_files(files);
   }
-  return entry && entry->tier == cucascade::memory::Tier::GPU &&
+  return entry && entry->tier == sirius::accel::tier::DEVICE &&
          !entry->cache_info.column_projection_for(get.GetColumnIds(), scan_source_names(get))
             .empty();
 }

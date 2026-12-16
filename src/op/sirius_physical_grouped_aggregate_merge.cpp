@@ -15,7 +15,7 @@
  */
 #include "op/sirius_physical_grouped_aggregate_merge.hpp"
 
-#include "cucascade/utils/overloaded.hpp"
+#include "util/overloaded.hpp"
 #include "data/data_batch_utils.hpp"
 #include "op/aggregate/aggregate_op_util.hpp"
 #include "op/aggregate/average.hpp"
@@ -221,7 +221,7 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::get_next
   // the partition index
   std::lock_guard<std::mutex> lg(lock);
   if (current_partition_index < ports.begin()->second->repo->num_partitions()) {
-    std::vector<::std::shared_ptr<::cucascade::data_batch>> input_batch;
+    std::vector<::std::shared_ptr<::sirius::accel::data_batch>> input_batch;
     bool found_batch       = true;
     auto this_partition_id = current_partition_index;
     while (found_batch) {
@@ -245,7 +245,7 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::get_next
 }
 
 std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
-  const operator_data& input_data, ::cuda::stream_ref stream)
+  const operator_data& input_data)
 {
   nvtx_scoped_range nvtx_range{"sirius_physical_grouped_aggregate_merge::execute"};
   auto& input               = dynamic_cast<const pipelineable_operator_data&>(input_data);
@@ -275,12 +275,11 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
   }
 
   // Merge multiple batches, or use single batch directly if only one
-  std::shared_ptr<::cucascade::data_batch> merged;
+  std::shared_ptr<::sirius::accel::data_batch> merged;
   if (input_batches.size() == 1) {
     const auto clone_batch_id = sirius::get_next_batch_id();
     merged                    = input_batches[0].clone(
       clone_batch_id,
-      stream,
       telemetry::quent_data_batch_probe::create(batch_telemetry(), clone_batch_id));
   } else {
     // cuDF's SUM wraps past 128 bits; a HUGEINT input's partials can get there.
@@ -297,7 +296,7 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
         partials.push_back(get_cudf_table_view(batch).column(layout.partial_column(*sum_idx)));
       }
       require_decimal128_partial_sums_in_range(
-        partials, stream, input_batches[0].get_memory_space()->get_default_allocator());
+        partials, input_batches[0].get_memory_space()->get_default_allocator());
     }
     merged =
       gpu_merge_impl::merge_grouped_aggregate(input_batches,
@@ -305,7 +304,6 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
                                               cudf_aggregates,
                                               static_cast<int>(layout.num_carried()),
                                               make_carried_block_layout(aggregate_slots).order,
-                                              stream,
                                               *input_batches[0].get_memory_space(),
                                               batch_telemetry(),
                                               cudf_aggregate_is_wide_integer_sum);
@@ -314,7 +312,7 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
   // If no post-processing needed, return merged result directly
   if (partials_are_output() && !has_int64_hugeint(get_cudf_table_view(merged->to_read_only()))) {
     return std::make_unique<pipelineable_operator_data>(
-      std::vector<std::shared_ptr<::cucascade::data_batch>>{merged});
+      std::vector<std::shared_ptr<::sirius::accel::data_batch>>{merged});
   }
 
   // Post-merge projection: handle AVG (SUM/COUNT), STDDEV_SAMP (finalized state), COUNT DISTINCT
@@ -324,8 +322,8 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
   auto merged_mut  = merged->to_mutable();
   auto* space      = merged_mut.get_memory_space();
   auto mr          = space->get_default_allocator();
-  auto& gpu_rep    = merged_mut.get_data()->cast<cucascade::gpu_table_representation>();
-  auto merged_cols = gpu_rep.release_table(stream)->release();
+  auto& gpu_rep    = merged_mut.get_data()->cast<sirius::accel::device_data_representation>();
+  auto merged_cols = gpu_rep.release_table()->release();
 
   std::vector<std::unique_ptr<cudf::column>> output_cols;
 
@@ -334,11 +332,11 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
     output_cols.push_back(std::move(merged_cols[i]));
   }
 
-  auto const finalize = cucascade::utils::overloaded{
+  auto const finalize = sirius::util::overloaded{
     [&](plain_slot const& slot) {
       auto column = std::move(merged_cols[layout.partial_column(slot.partial_idx)]);
       // INT64 is widened to HUGEINT's carrier; DECIMAL128 passes through.
-      if (slot.returns_hugeint) { return to_hugeint_carrier(std::move(column), stream, mr); }
+      if (slot.returns_hugeint) { return to_hugeint_carrier(std::move(column), mr); }
       return column;
     },
     [&](avg_slot const& slot) {
@@ -350,23 +348,23 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
       if (is_decimal) {
         // DECIMAL: divide directly in fixed-point to preserve precision
         avg_col = cudf::binary_operation(
-          sum_view, count_view, cudf::binary_operator::DIV, slot.output_type, stream, mr);
+          sum_view, count_view, cudf::binary_operator::DIV, slot.output_type, mr);
       } else {
-        avg_col = average_as_double(sum_view, count_view, stream, mr);
+        avg_col = average_as_double(sum_view, count_view, mr);
       }
       return avg_col;
     },
     [&](stddev_samp_slot const& slot) {
       return finalize_stddev(
-        merged_cols[layout.partial_column(slot.partial_idx)]->view(), stream, mr);
+        merged_cols[layout.partial_column(slot.partial_idx)]->view(), mr);
     },
     [&](count_distinct_slot const& slot) {
       // The merged column is a LIST column (output of MERGE_SETS). Count elements per row to
       // produce the final distinct count, then cast to INT64.
       auto list_view =
         cudf::lists_column_view(merged_cols[layout.partial_column(slot.partial_idx)]->view());
-      auto count_int32 = cudf::lists::count_elements(list_view, stream, mr);
-      return cudf::cast(count_int32->view(), cudf::data_type{cudf::type_id::INT64}, stream, mr);
+      auto count_int32 = cudf::lists::count_elements(list_view, mr);
+      return cudf::cast(count_int32->view(), cudf::data_type{cudf::type_id::INT64}, mr);
     },
     [&](first_slot const& slot) {
       return std::move(merged_cols[layout.carried_column(slot.carried_idx)]);
@@ -377,9 +375,9 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
   }
 
   auto output_table = std::make_unique<cudf::table>(std::move(output_cols));
-  auto result = sirius::make_data_batch(std::move(output_table), *space, stream, batch_telemetry());
+  auto result = sirius::make_data_batch(std::move(output_table), *space, batch_telemetry());
   return std::make_unique<pipelineable_operator_data>(
-    std::vector<std::shared_ptr<::cucascade::data_batch>>{result});
+    std::vector<std::shared_ptr<::sirius::accel::data_batch>>{result});
 }
 }  // namespace op
 }  // namespace sirius

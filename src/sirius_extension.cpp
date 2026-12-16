@@ -73,11 +73,11 @@
 #include <rmm/cuda_stream.hpp>
 
 #include <absl/cleanup/cleanup.h>
-#include <cucascade/cudf/host_data_representation.hpp>
-#include <cucascade/data/data_batch.hpp>
-#include <cucascade/memory/common.hpp>
-#include <cucascade/memory/memory_reservation.hpp>
-#include <cucascade/memory/memory_space.hpp>
+#include "accel/representations.hpp"
+#include "accel/data_batch.hpp"
+#include "accel/tier.hpp"
+#include "accel/memory_reservation.hpp"
+#include "accel/memory_space.hpp"
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 
 #include <array>
@@ -1198,7 +1198,7 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
     // then converted to a host_data_representation (via the GPU<->HOST converter) so
     // the pinned data lives in pinned host memory.
     auto& memory_manager = sirius_ctx->get_memory_manager();
-    auto gpu_spaces      = memory_manager.get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+    auto gpu_spaces      = memory_manager.get_memory_spaces_for_tier(sirius::accel::tier::DEVICE);
     if (gpu_spaces.empty()) {
       throw InvalidInputException("pin_table: no GPU memory space available");
     }
@@ -1207,13 +1207,13 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
     // Each round-robin GPU's host conversion should pin its data on the host
     // memory_space whose NUMA node matches the GPU. Fall back to host_spaces[0]
     // when the GPU's NUMA node is unknown or no matching host space exists.
-    std::unordered_map<int, cucascade::memory::memory_space*> host_space_by_gpu;
+    std::unordered_map<int, sirius::accel::memory_space*> host_space_by_gpu;
     if (data.args.tier == "host") {
-      auto host_spaces = memory_manager.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+      auto host_spaces = memory_manager.get_memory_spaces_for_tier(sirius::accel::tier::HOST);
       if (host_spaces.empty()) {
         throw InvalidInputException("pin_table: no HOST memory space available");
       }
-      auto* fallback_host = const_cast<cucascade::memory::memory_space*>(host_spaces[0]);
+      auto* fallback_host = const_cast<sirius::accel::memory_space*>(host_spaces[0]);
       auto const& topo    = sirius_ctx->get_config().get_hw_topology();
       for (auto const* gpu_space : gpu_spaces) {
         int const gpu_id = gpu_space->get_device_id();
@@ -1221,11 +1221,11 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
         if (static_cast<size_t>(gpu_id) < topo.gpus.size()) {
           numa_node = topo.gpus[gpu_id].numa_node;
         }
-        cucascade::memory::memory_space* picked = fallback_host;
+        sirius::accel::memory_space* picked = fallback_host;
         if (numa_node >= 0) {
           for (auto* hs : host_spaces) {
             if (hs->get_device_id() == numa_node) {
-              picked = const_cast<cucascade::memory::memory_space*>(hs);
+              picked = const_cast<sirius::accel::memory_space*>(hs);
               break;
             }
           }
@@ -1239,10 +1239,10 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
 
     // materialize_all_batches round-robins reads across these GPUs and reports the
     // per-batch placement; insert_pinned_entry wants non-const memory_space*.
-    std::vector<cucascade::memory::memory_space*> gpu_spaces_mut;
+    std::vector<sirius::accel::memory_space*> gpu_spaces_mut;
     gpu_spaces_mut.reserve(gpu_spaces.size());
     for (auto const* s : gpu_spaces) {
-      gpu_spaces_mut.push_back(const_cast<cucascade::memory::memory_space*>(s));
+      gpu_spaces_mut.push_back(const_cast<sirius::accel::memory_space*>(s));
     }
 
     // Build the ingestible (drives the metadata walk + decode) from one table_info.
@@ -1572,7 +1572,7 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
         // These columns are private to this result; moving their buffers makes this
         // normalization independent of payload size, without another GPU copy.
         std::vector<std::unique_ptr<cudf::table>> tables;
-        std::vector<cucascade::memory::memory_space*> spaces;
+        std::vector<sirius::accel::memory_space*> spaces;
         for (auto& chunk : dev_result.chunks) {
           std::vector<std::unique_ptr<cudf::column>> columns;
           for (auto& column : chunk.columns) {
@@ -1955,11 +1955,11 @@ static void SiriusCreateAnnIndexFunction(ClientContext& context,
 
   // Get the vector column onto a single GPU as one contiguous column for one cuVS index
   auto& memory_manager = sirius_ctx->get_memory_manager();
-  auto gpu_spaces      = memory_manager.get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+  auto gpu_spaces      = memory_manager.get_memory_spaces_for_tier(sirius::accel::tier::DEVICE);
   if (gpu_spaces.empty()) {
     throw InvalidInputException("sirius_create_ann_index: no GPU memory space available");
   }
-  auto* target_space   = const_cast<cucascade::memory::memory_space*>(gpu_spaces[0]);
+  auto* target_space   = const_cast<sirius::accel::memory_space*>(gpu_spaces[0]);
   int const target_gpu = target_space->get_device_id();
   rmm::cuda_set_device_raii device_guard{rmm::cuda_device_id{target_gpu}};
 
@@ -1974,7 +1974,7 @@ static void SiriusCreateAnnIndexFunction(ClientContext& context,
       table_name,
       {entry.oid, entry.GetStorage().GetRowGroupCollection()});
   sirius::scan_manager::pinned_entry const* pin = pin_owner.get();
-  if (pin == nullptr || pin->tier != cucascade::memory::Tier::GPU) {
+  if (pin == nullptr || pin->tier != sirius::accel::tier::DEVICE) {
     throw InvalidInputException("sirius_create_ann_index: table '" + data.table_name +
                                 "' must be pinned on the GPU tier before building an index");
   }
@@ -2023,7 +2023,7 @@ static void SiriusCreateAnnIndexFunction(ClientContext& context,
   std::size_t const footprint = sirius::vss::ivf_flat_reservation_bytes(n_rows, dim, n_lists);
 
   [[maybe_unused]] auto* pool =
-    target_space->get_memory_resource_of<cucascade::memory::Tier::GPU>();
+    target_space->get_memory_resource_of<sirius::accel::tier::DEVICE>();
   SIRIUS_LOG_DEBUG(
     "[ann_index] build begin, GPU:{} allocated={} bytes reserved={} bytes footprint={} bytes "
     "(rows={} dim={} n_lists={})",
@@ -2084,7 +2084,7 @@ static void SiriusCreateAnnIndexFunction(ClientContext& context,
   // Bind the reservation to the build stream for the build only. The reservation
   // is released after the build, so the index is just ordinary allocated GPU memory.
   rmm::cuda_stream build_stream;
-  auto* allocator = reservation->get_memory_resource_of<cucascade::memory::Tier::GPU>();
+  auto* allocator = reservation->get_memory_resource_of<sirius::accel::tier::DEVICE>();
   if (allocator == nullptr ||
       !allocator->attach_reservation_to_tracker(build_stream, std::move(reservation))) {
     throw InvalidInputException(
@@ -2259,7 +2259,7 @@ struct SiriusVectorSearchBindData : public TableFunctionData {
 };
 
 struct SiriusVectorSearchGlobalState : public GlobalTableFunctionState {
-  std::unique_ptr<cucascade::host_data_representation> host_repr;
+  std::unique_ptr<sirius::accel::host_data_representation> host_repr;
   std::unique_ptr<sirius::op::result::host_table_chunk_reader> reader;
 };
 

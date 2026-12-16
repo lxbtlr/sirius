@@ -50,8 +50,7 @@ class sirius_physical_cte : public sirius_physical_operator {
   std::size_t table_index;
   std::string ctename;
 
-  std::unique_ptr<operator_data> execute(const operator_data& input_data,
-                                         ::cuda::stream_ref stream) override;
+  std::unique_ptr<operator_data> execute(const operator_data& input_data) override;
 
  public:
   // Sink interface

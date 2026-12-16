@@ -22,7 +22,7 @@
 
 #include <cudf/types.hpp>
 
-#include <cucascade/data/data_repository.hpp>
+#include "accel/data_repository.hpp"
 
 #include <cstddef>
 #include <exception>
@@ -51,7 +51,7 @@ class sirius_physical_streaming_sink : public sirius_physical_operator {
   sirius_physical_streaming_sink(
     duckdb::vector<sirius::logical_type> types,
     std::size_t estimated_cardinality,
-    std::shared_ptr<cucascade::shared_data_repository> output_repository);
+    std::shared_ptr<sirius::accel::data_repository> output_repository);
 
   /// N destinations: GPU-hash-partition each batch; slice i → output_repositories[i].
   /// @throws sirius::invalid_input_exception on empty/null repos, N>1 with no keys, cast/key
@@ -59,7 +59,7 @@ class sirius_physical_streaming_sink : public sirius_physical_operator {
   sirius_physical_streaming_sink(
     duckdb::vector<sirius::logical_type> types,
     std::size_t estimated_cardinality,
-    std::vector<std::shared_ptr<cucascade::shared_data_repository>> output_repositories,
+    std::vector<std::shared_ptr<sirius::accel::data_repository>> output_repositories,
     partition_spec spec);
 
   bool is_sink() const override { return true; }
@@ -74,11 +74,10 @@ class sirius_physical_streaming_sink : public sirius_physical_operator {
   // -----------------------------------------------------------------------
 
   /// Pass-through so sink() sees the batches; base returns empty.
-  std::unique_ptr<operator_data> execute(const operator_data& input_data,
-                                         ::cuda::stream_ref stream) override;
+  std::unique_ptr<operator_data> execute(const operator_data& input_data) override;
 
   /// N=1: native push. N>1: hash-partition; skip empty slices. Refused push = silent drop.
-  void sink(const operator_data& input_data, ::cuda::stream_ref stream) override;
+  void sink(const operator_data& input_data) override;
 
   /// 0 if N==1; ~2× when partitioned (hash_partition holds reorder + slices).
   [[nodiscard]] std::size_t no_history_peak_memory_estimate(
@@ -93,7 +92,7 @@ class sirius_physical_streaming_sink : public sirius_physical_operator {
   /// @return nullopt means nothing now, not EOS — use drained(index).
   /// @throws sirius::invalid_input_exception when `index` is out of range.
   /// @throws pending producer error ahead of queued batches (S4).
-  std::optional<std::shared_ptr<cucascade::data_batch>> pull(std::size_t index = 0);
+  std::optional<std::shared_ptr<sirius::accel::data_batch>> pull(std::size_t index = 0);
 
   /// Block until HAS_DATA or ended (S5 with pull: re-check after wake). External threads only.
   /// @throws sirius::invalid_input_exception when `index` is out of range.

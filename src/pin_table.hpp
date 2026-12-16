@@ -94,7 +94,7 @@ using pinned_column_storage_matrix = std::vector<std::vector<pinned_column_stora
 /// table, into @c insert_pinned_entry_host.
 struct materialized_pin {
   std::vector<std::unique_ptr<cudf::table>> tables;
-  std::vector<cucascade::memory::memory_space*> chunk_memory_spaces;
+  std::vector<sirius::accel::memory_space*> chunk_memory_spaces;
   /// Chunk-major stored-column metadata, parallel to @c tables and their columns.
   pinned_column_storage_matrix column_storage;
   /// Row count of each materialized chunk (parallel to @c tables). For duckdb-native
@@ -173,7 +173,7 @@ struct pin_materialization_options {
 ///                            narrowing).
 materialized_pin materialize_all_batches(
   op::scan::gpu_ingestible& ingestible,
-  std::span<cucascade::memory::memory_space* const> gpu_spaces,
+  std::span<sirius::accel::memory_space* const> gpu_spaces,
   cucascade::io::ioctx& io_ctx,
   duckdb::vector<duckdb::LogicalType> const& pinned_column_types,
   pin_materialization_options options = {});
@@ -184,9 +184,9 @@ materialized_pin materialize_all_batches(
 /// table may mix the two forms. @c chunks holds one representation per emitted
 /// batch in emission order — each element is either a @c cucascade::
 /// host_data_representation (uncompressed) or a @c sirius::
-/// compressed_host_representation; both derive from @c cucascade::idata_representation.
+/// compressed_host_representation; both derive from @c sirius::accel::idata_representation.
 struct host_pin_result {
-  std::vector<std::shared_ptr<cucascade::idata_representation>> chunks;
+  std::vector<std::shared_ptr<sirius::accel::idata_representation>> chunks;
   /// Chunk-major stored-column metadata, recorded from each GPU table right before it is
   /// compressed or converted to host storage. Parallel to @c chunks and their columns.
   pinned_column_storage_matrix column_storage;
@@ -261,7 +261,7 @@ void before_pin_staging_allocation();
 struct device_pin_chunk {
   std::shared_ptr<sirius::compressed_device_representation> compressed;
   std::vector<std::shared_ptr<cudf::column>> columns;
-  cucascade::memory::memory_space* memory_space{nullptr};
+  sirius::accel::memory_space* memory_space{nullptr};
 };
 
 /// Result of driving a GPU-tier pin with optional Simpatico compression. Each
@@ -306,8 +306,8 @@ struct device_pin_result {
 ///         captures.
 host_pin_result materialize_pin_to_host(
   op::scan::gpu_ingestible& ingestible,
-  std::span<cucascade::memory::memory_space* const> gpu_spaces,
-  const std::unordered_map<int, cucascade::memory::memory_space*>& host_space_by_gpu,
+  std::span<sirius::accel::memory_space* const> gpu_spaces,
+  const std::unordered_map<int, sirius::accel::memory_space*>& host_space_by_gpu,
   scan_manager::host_pin_placement& placement,
   cucascade::io::ioctx& io_ctx,
   duckdb::vector<duckdb::LogicalType> const& pinned_column_types,
@@ -331,7 +331,7 @@ host_pin_result materialize_pin_to_host(
 /// \param options             Per-pin materialization behavior (narrowing and statistics).
 device_pin_result materialize_all_batches_compressed(
   op::scan::gpu_ingestible& ingestible,
-  std::span<cucascade::memory::memory_space* const> gpu_spaces,
+  std::span<sirius::accel::memory_space* const> gpu_spaces,
   cucascade::io::ioctx& io_ctx,
   duckdb::vector<duckdb::LogicalType> const& pinned_column_types,
   compression_pin_config const& compression,

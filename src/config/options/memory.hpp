@@ -6,7 +6,7 @@
 #include "config/size.hpp"
 #include "config/validators.hpp"
 
-#include <cucascade/memory/config.hpp>
+#include "accel/accel_memory_config.hpp"
 
 #include <cstddef>
 #include <string>
@@ -102,13 +102,13 @@ struct host_memory_options : block_base<host_memory_options> {
 
   config_option<ubytes> block_size = option<ubytes>("block_size")
                                        .validate(positive<ubytes>{})
-                                       .fallback(ubytes(cucascade::memory::default_block_size))
+                                       .fallback(ubytes(sirius::accel::default_block_size))
                                        .mark_production()
                                        .describe("allocation block size of the pinned host pools")
                                        .build();
   config_option<std::size_t> pool_size = option<std::size_t>("pool_size")
                                            .validate(positive<std::size_t>{})
-                                           .fallback(cucascade::memory::default_pool_size)
+                                           .fallback(sirius::accel::default_pool_size)
                                            .mark_production()
                                            .describe("allocation blocks per pinned host pool")
                                            .build();

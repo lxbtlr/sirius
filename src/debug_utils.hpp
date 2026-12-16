@@ -40,10 +40,9 @@ struct host_column_nulls {
  * @brief Copy a column's null bitmask from device to host.
  *
  * @param col Column whose null mask to copy
- * @param stream CUDA stream for async memcpy
  * @return host_column_nulls with mask data (empty if column has no nulls)
  */
-host_column_nulls copy_null_mask_to_host(cudf::column_view const& col, ::cuda::stream_ref stream);
+host_column_nulls copy_null_mask_to_host(cudf::column_view const& col);
 
 /**
  * @brief Log schema metadata for a data batch.
@@ -54,11 +53,9 @@ host_column_nulls copy_null_mask_to_host(cudf::column_view const& col, ::cuda::s
  * a single string and emitted in one atomic SIRIUS_LOG_DEBUG call.
  *
  * @param batch     The data batch to inspect (must be in GPU tier)
- * @param stream    CUDA stream for synchronization (per INFRA-01)
  * @param col_names Optional column names (cudf::table_view has no names)
  */
-void debug_schema(cucascade::data_batch& batch,
-                  ::cuda::stream_ref stream,
+void debug_schema(sirius::accel::data_batch& batch,
                   std::vector<std::string> const& col_names = {});
 
 /**
@@ -68,11 +65,9 @@ void debug_schema(cucascade::data_batch& batch,
  * Outputs a [SIRIUS_DIAG] block with null analysis.
  *
  * @param batch     The data batch to inspect (must be in GPU tier)
- * @param stream    CUDA stream for synchronization (per INFRA-01)
  * @param col_names Optional column names
  */
-void debug_nulls(cucascade::data_batch& batch,
-                 ::cuda::stream_ref stream,
+void debug_nulls(sirius::accel::data_batch& batch,
                  std::vector<std::string> const& col_names = {});
 
 /**
@@ -91,16 +86,14 @@ enum class DebugFormat { ALIGNED, CSV };
  *
  * @param batch          The data batch to inspect (must be in GPU tier)
  * @param n              Number of rows to display (clamped to actual row count)
- * @param stream         CUDA stream for device-to-host copies
  * @param format         Output format: ALIGNED (default) or CSV
  * @param col_names      Optional column names (falls back to col[N])
  * @param max_string_len Maximum display length for STRING values. Longer
  *                       strings truncated with '...' suffix. Pass 0 for no
  *                       truncation.
  */
-void debug_head(cucascade::data_batch& batch,
+void debug_head(sirius::accel::data_batch& batch,
                 cudf::size_type n,
-                ::cuda::stream_ref stream,
                 DebugFormat format                        = DebugFormat::ALIGNED,
                 std::vector<std::string> const& col_names = {},
                 cudf::size_type max_string_len            = 50);
@@ -114,11 +107,9 @@ void debug_head(cucascade::data_batch& batch,
  * DECIMAL, TIMESTAMP, DATE) display as "(non-numeric, skipped)".
  *
  * @param batch     The data batch to inspect (must be in GPU tier)
- * @param stream    CUDA stream for GPU reduction operations
  * @param col_names Optional column names (falls back to col[N])
  */
-void debug_stats(cucascade::data_batch& batch,
-                 ::cuda::stream_ref stream,
+void debug_stats(sirius::accel::data_batch& batch,
                  std::vector<std::string> const& col_names = {});
 
 /**
@@ -132,11 +123,9 @@ void debug_stats(cucascade::data_batch& batch,
  * Output format per column: "col[N] checksum: 0xABCD1234EF567890 nulls=2" (per D-11).
  *
  * @param batch     The data batch to checksum (must be in GPU tier)
- * @param stream    CUDA stream for GPU operations
  * @param col_names Optional column names (falls back to col[N])
  */
-void debug_checksum(cucascade::data_batch& batch,
-                    ::cuda::stream_ref stream,
+void debug_checksum(sirius::accel::data_batch& batch,
                     std::vector<std::string> const& col_names = {});
 
 /**
@@ -149,14 +138,12 @@ void debug_checksum(cucascade::data_batch& batch,
  *
  * @param batch_a       First batch (must be in GPU tier)
  * @param batch_b       Second batch (must be in GPU tier)
- * @param stream        CUDA stream for device-to-host copies
  * @param max_diff_rows Max differing row indices shown per column (default 10)
  * @param max_rows      Skip value comparison if either batch exceeds this (default 10M)
  * @param col_names     Optional column names
  */
-void debug_diff(cucascade::data_batch& batch_a,
-                cucascade::data_batch& batch_b,
-                ::cuda::stream_ref stream,
+void debug_diff(sirius::accel::data_batch& batch_a,
+                sirius::accel::data_batch& batch_b,
                 cudf::size_type max_diff_rows             = 10,
                 cudf::size_type max_rows                  = 10'000'000,
                 std::vector<std::string> const& col_names = {});
@@ -170,15 +157,13 @@ void debug_diff(cucascade::data_batch& batch_a,
  *
  * @param batch          The data batch to sample (must be in GPU tier)
  * @param n              Number of rows to sample (clamped to batch size)
- * @param stream         CUDA stream for device-to-host copies
  * @param format         Output format: ALIGNED (default) or CSV
  * @param col_names      Optional column names
  * @param max_string_len Maximum display length for STRING values (0 = no limit)
  * @param seed           Optional RNG seed for reproducible sampling
  */
-void debug_sample(cucascade::data_batch& batch,
+void debug_sample(sirius::accel::data_batch& batch,
                   cudf::size_type n,
-                  ::cuda::stream_ref stream,
                   DebugFormat format                        = DebugFormat::ALIGNED,
                   std::vector<std::string> const& col_names = {},
                   cudf::size_type max_string_len            = 50,

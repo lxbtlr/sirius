@@ -29,8 +29,8 @@
 
 #include <cudf/types.hpp>
 
-#include <cucascade/data/data_batch.hpp>
-#include <cucascade/data/data_repository.hpp>
+#include "accel/data_batch.hpp"
+#include "accel/data_repository.hpp"
 
 #include <array>
 #include <atomic>
@@ -84,12 +84,12 @@ enum class TaskCreationHint { WAITING_FOR_INPUT_DATA, READY };
 /**
  * @brief Display name of a memory tier for telemetry attributes.
  */
-[[nodiscard]] constexpr const char* tier_display_name(::cucascade::memory::Tier tier)
+[[nodiscard]] constexpr const char* tier_display_name(::sirius::accel::tier tier)
 {
   switch (tier) {
-    case ::cucascade::memory::Tier::GPU: return "GPU";
-    case ::cucascade::memory::Tier::HOST: return "HOST";
-    case ::cucascade::memory::Tier::DISK: return "DISK";
+    case ::sirius::accel::tier::DEVICE: return "GPU";
+    case ::sirius::accel::tier::HOST: return "HOST";
+    case ::sirius::accel::tier::DISK: return "DISK";
     default: return "UNKNOWN";
   }
 }
@@ -186,8 +186,6 @@ class operator_data {
    *                                caller has no target preference, in which case
    *                                implementations should fall back to each batch's
    *                                current space (see pipelineable_operator_data).
-   * @param stream                  CUDA stream available for any data-movement
-   *                                kernels triggered by preparation.
    * Throws on failure.
    * pipelineable_operator_data rethrows rmm::out_of_memory after logging,
    * and throws sirius::internal_exception for unrecoverable preparation errors.
@@ -197,7 +195,7 @@ class operator_data {
    * Override when either condition changes.
    */
   virtual void prepare_for_processing(
-    const ::cucascade::memory::memory_space* requested_memory_space, ::cuda::stream_ref stream) {};
+    const ::sirius::accel::memory_space* requested_memory_space) {};
 
   /**
    * @brief Estimate the uncompressed GPU memory footprint of this data.
@@ -281,10 +279,10 @@ class pipelineable_operator_data : public operator_data {
  public:
   pipelineable_operator_data()
   {
-    _data_batches = std::vector<std::shared_ptr<::cucascade::data_batch>>();
+    _data_batches = std::vector<std::shared_ptr<::sirius::accel::data_batch>>();
   }
   explicit pipelineable_operator_data(
-    std::vector<std::shared_ptr<::cucascade::data_batch>> data_batches,
+    std::vector<std::shared_ptr<::sirius::accel::data_batch>> data_batches,
     std::optional<std::size_t> position = std::nullopt)
     : _data_batches(std::move(data_batches)), _position(position)
   {
@@ -325,7 +323,7 @@ class pipelineable_operator_data : public operator_data {
    * @throws std::invalid_argument if @p batches does not line up with the current batches
    */
   [[nodiscard]] virtual std::unique_ptr<pipelineable_operator_data> with_batches_preserving_rows(
-    std::vector<std::shared_ptr<::cucascade::data_batch>> batches) const;
+    std::vector<std::shared_ptr<::sirius::accel::data_batch>> batches) const;
 
   [[nodiscard]] operator_data_type get_type() const override
   {
@@ -335,14 +333,14 @@ class pipelineable_operator_data : public operator_data {
   /**
    * @brief Get idle data batch pointers, lazily populating from read-only batches if needed.
    */
-  [[nodiscard]] const std::vector<std::shared_ptr<::cucascade::data_batch>>& get_data_batches()
+  [[nodiscard]] const std::vector<std::shared_ptr<::sirius::accel::data_batch>>& get_data_batches()
     const;
 
   /**
    * @brief Get read-only accessors for the batches. Returns the pin locks acquired by
    * prepare_for_processing if present, otherwise transient read locks built from the idle batches.
    */
-  [[nodiscard]] std::vector<::cucascade::read_only_data_batch> get_read_only_batches() const;
+  [[nodiscard]] std::vector<::sirius::accel::read_only_data_batch> get_read_only_batches() const;
 
   /**
    * @brief Forward the same batches in a plain payload, retaining their read locks.
@@ -363,7 +361,7 @@ class pipelineable_operator_data : public operator_data {
    * the operator just produced) gets a new handle.
    */
   [[nodiscard]] std::unique_ptr<pipelineable_operator_data> forward_with_read_only_locks(
-    std::vector<std::shared_ptr<::cucascade::data_batch>> batches,
+    std::vector<std::shared_ptr<::sirius::accel::data_batch>> batches,
     std::optional<std::size_t> position) const;
 
   /**
@@ -382,8 +380,7 @@ class pipelineable_operator_data : public operator_data {
    * storing the results in _read_only_data_batches. Throws sirius::internal_exception
    * if any batch pointer is null or any batch fails to lock. Propagates rmm::out_of_memory.
    */
-  void prepare_for_processing(const ::cucascade::memory::memory_space* requested_memory_space,
-                              ::cuda::stream_ref stream) override;
+  void prepare_for_processing(const ::sirius::accel::memory_space* requested_memory_space) override;
 
   [[nodiscard]] std::size_t get_estimated_size_in_bytes() const override
   {
@@ -398,7 +395,7 @@ class pipelineable_operator_data : public operator_data {
 
   [[nodiscard]] std::string get_origin_tiers() const override
   {
-    std::array<bool, static_cast<std::size_t>(::cucascade::memory::Tier::SIZE)> present{};
+    std::array<bool, static_cast<std::size_t>(::sirius::accel::tier::SIZE)> present{};
     for (auto const& ro : get_read_only_batches()) {
       if (!ro.get_data()) { continue; }
       auto tier = static_cast<std::size_t>(ro.get_current_tier());
@@ -408,7 +405,7 @@ class pipelineable_operator_data : public operator_data {
     for (std::size_t i = 0; i < present.size(); ++i) {
       if (!present[i]) { continue; }
       if (!result.empty()) { result += '+'; }
-      result += tier_display_name(static_cast<::cucascade::memory::Tier>(i));
+      result += tier_display_name(static_cast<::sirius::accel::tier>(i));
     }
     return result.empty() ? "UNKNOWN" : result;
   }
@@ -431,18 +428,18 @@ class pipelineable_operator_data : public operator_data {
   /// The original ID of the batch at @p position, which must hold a non-null batch.
   [[nodiscard]] std::uint64_t original_batch_id_at(std::size_t position) const;
 
-  std::vector<std::shared_ptr<::cucascade::data_batch>> _data_batches;
+  std::vector<std::shared_ptr<::sirius::accel::data_batch>> _data_batches;
   std::optional<std::size_t> _position;
   /// (position, original ID) of each batch that a row-preserving replacement swapped for a batch
   /// with another ID; usually empty.
   std::vector<std::pair<std::size_t, std::uint64_t>> _replaced_batch_ids;
-  std::optional<std::vector<::cucascade::read_only_data_batch>> _read_only_data_batches;
+  std::optional<std::vector<::sirius::accel::read_only_data_batch>> _read_only_data_batches;
 };
 
 /// Output of a row router. Each batch has its own destination; omitted empty slices retain IDs.
 class routed_operator_data : public pipelineable_operator_data {
  public:
-  routed_operator_data(std::vector<std::shared_ptr<cucascade::data_batch>> batches,
+  routed_operator_data(std::vector<std::shared_ptr<sirius::accel::data_batch>> batches,
                        std::vector<std::size_t> destinations,
                        std::optional<std::size_t> position = std::nullopt)
     : pipelineable_operator_data(std::move(batches), position),
@@ -454,7 +451,7 @@ class routed_operator_data : public pipelineable_operator_data {
   }
   [[nodiscard]] std::vector<std::size_t> const& destinations() const { return _destinations; }
   [[nodiscard]] std::unique_ptr<pipelineable_operator_data> with_batches_preserving_rows(
-    std::vector<std::shared_ptr<cucascade::data_batch>> batches) const override
+    std::vector<std::shared_ptr<sirius::accel::data_batch>> batches) const override
   {
     auto replacement = std::make_unique<routed_operator_data>(std::move(batches), _destinations);
     replacement->adopt_row_identity(*this);
@@ -479,7 +476,7 @@ class partitioned_operator_data : public pipelineable_operator_data {
   /// partition to a GPU, that GPU becomes this data's preferred device, so the task creator puts
   /// every task of the partition on it (cuco hash tables must stay on one device).
   /// @throws std::invalid_argument if `partition_idx >= placement.num_partitions()`.
-  partitioned_operator_data(std::vector<std::shared_ptr<::cucascade::data_batch>> data_batches,
+  partitioned_operator_data(std::vector<std::shared_ptr<::sirius::accel::data_batch>> data_batches,
                             std::size_t partition_idx,
                             partition_placement const& placement,
                             std::optional<std::size_t> position = std::nullopt)
@@ -499,7 +496,7 @@ class partitioned_operator_data : public pipelineable_operator_data {
   /// the GPU already holding the data. Used when a consumer produced a single partition, where no
   /// cross-task device agreement is required.
   explicit partitioned_operator_data(
-    std::vector<std::shared_ptr<::cucascade::data_batch>> data_batches,
+    std::vector<std::shared_ptr<::sirius::accel::data_batch>> data_batches,
     std::optional<std::size_t> position = std::nullopt)
     : pipelineable_operator_data(std::move(data_batches), position)
   {
@@ -519,7 +516,7 @@ class partitioned_operator_data : public pipelineable_operator_data {
 
   /// Keeps the partition index; see `pipelineable_operator_data::with_batches_preserving_rows`.
   [[nodiscard]] std::unique_ptr<pipelineable_operator_data> with_batches_preserving_rows(
-    std::vector<std::shared_ptr<::cucascade::data_batch>> batches) const override;
+    std::vector<std::shared_ptr<::sirius::accel::data_batch>> batches) const override;
 
  protected:
   /// Takes the row identity and the partition index of @p source.
@@ -777,8 +774,7 @@ class sirius_physical_operator {
   /// guarantee that batches have positions. This analysis does not consult session settings.
   [[nodiscard]] sirius::OrderPreservationType output_order() const;
 
-  virtual std::unique_ptr<operator_data> execute(const operator_data& input_data,
-                                                 ::cuda::stream_ref stream);
+  virtual std::unique_ptr<operator_data> execute(const operator_data& input_data);
 
  public:
   // Source interface
@@ -814,7 +810,7 @@ class sirius_physical_operator {
 
  public:
   // Sink interface
-  virtual void sink(const operator_data& input_data, ::cuda::stream_ref stream);
+  virtual void sink(const operator_data& input_data);
 
   //! An operator is a pipeline sink iff its tree parent is a PARTITION, BUILD_FILTER, or
   //! DENSE_COUNT_JOIN — computed from `_parent_op` from the final tree. Those parents consume a
@@ -890,7 +886,7 @@ class sirius_physical_operator {
     /// May be NULL for dependency-only ports that carry no data flow (e.g., "dependency").
     /// Null repos are treated as "empty, not data-gating" by the base-class port handling methods
     /// (get_next_task_hint, get_next_task_input_data, all_ports_empty, push_data_batch).
-    ::cucascade::shared_data_repository* repo;
+    ::sirius::accel::data_repository* repo;
     std::shared_ptr<pipeline::sirius_pipeline> src_pipeline;
     std::shared_ptr<pipeline::sirius_pipeline> dest_pipeline;
     //! A UUID for a port on an operator at the beginning of a
@@ -923,16 +919,16 @@ class sirius_physical_operator {
    * @brief Publishes @p batch to an explicit destination after observing its arrival.
    */
   virtual void push_data_batch_partitioned(std::string_view port_id,
-                                           std::shared_ptr<cucascade::data_batch> batch,
+                                           std::shared_ptr<sirius::accel::data_batch> batch,
                                            std::size_t partition_idx);
 
   void push_data_batch_at_position(std::string_view port_id,
-                                   std::shared_ptr<::cucascade::data_batch> batch,
+                                   std::shared_ptr<::sirius::accel::data_batch> batch,
                                    std::size_t position,
                                    std::size_t partition_idx = 0);
 
   /// Publish to destination zero after on_input_batch_pushed observes the batch.
-  void push_data_batch(std::string_view port_id, std::shared_ptr<::cucascade::data_batch> batch);
+  void push_data_batch(std::string_view port_id, std::shared_ptr<::sirius::accel::data_batch> batch);
   //! Add a port to the operator
   void add_port(std::string_view port_id, std::unique_ptr<port> p);
   //! Look up a port, or nullptr if absent. Use @ref get_port when absence is an error.
@@ -997,7 +993,7 @@ class sirius_physical_operator {
    * uses the hook to certify dynamic-filter input. An engine-invariant failure may throw before the
    * batch is added. The default does nothing.
    */
-  virtual void on_input_batch_pushed(std::string_view port_id, ::cucascade::data_batch& batch);
+  virtual void on_input_batch_pushed(std::string_view port_id, ::sirius::accel::data_batch& batch);
 
   std::shared_ptr<pipeline::sirius_pipeline> _pipeline;
   //! Lookup map: port name -> raw pointer into _ports_list (never owns)

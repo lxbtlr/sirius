@@ -1,6 +1,6 @@
 target_sources(
   sirius_objects
-  PRIVATE  # [upmem-strip] removed sources: aggregate/aggregate_op_util.cpp
+  PRIVATE
           partition/partition_exchange.cpp
           partition/consumer_partition_policy.cpp
           result/host_table_chunk_reader.cpp
@@ -29,6 +29,6 @@ target_sources(
           sirius_physical_table_scan.cpp
           sirius_physical_ungrouped_aggregate.cpp
           sirius_physical_union.cpp
-          )  # [upmem-strip] removed sources: scan/equality_delete_mask.cu
+          )
 
-# [upmem-strip] add_subdirectory(scan/arrow)
+

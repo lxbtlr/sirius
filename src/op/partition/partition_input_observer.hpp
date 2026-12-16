@@ -26,14 +26,12 @@ class sirius_physical_partition;
 class partition_input_observer {
  public:
   virtual ~partition_input_observer()                                             = default;
-  virtual void on_arrival(std::string_view port_id, cucascade::data_batch& batch) = 0;
+  virtual void on_arrival(std::string_view port_id, sirius::accel::data_batch& batch) = 0;
   virtual bool before_claim()                                                     = 0;
   virtual std::optional<uint64_t> before_transform(pipelineable_operator_data const& input,
-                                                   cucascade::read_only_data_batch const& batch,
-                                                   ::cuda::stream_ref stream)     = 0;
+                                                   sirius::accel::read_only_data_batch const& batch)     = 0;
   virtual void after_transform(uint64_t id,
-                               cucascade::memory::memory_space& space,
-                               ::cuda::stream_ref stream)                         = 0;
+                               sirius::accel::memory_space& space)                         = 0;
   virtual void finalize_input()                                                   = 0;
 };
 

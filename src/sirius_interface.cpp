@@ -19,7 +19,7 @@
 #include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "duckdb/main/settings.hpp"
-#include "memory/sirius_memory_reservation_manager.hpp"
+#include "accel/reservation_manager.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/sirius_physical_parquet_sink.hpp"
 #include "op/sirius_physical_streaming_source.hpp"
@@ -114,7 +114,7 @@ duckdb::unique_ptr<duckdb::QueryResult> sirius_interface::sirius_execute_query(
         if (context.IsInterrupted()) throw duckdb::InterruptException();
         auto runtime = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
         auto gpu_spaces =
-          runtime->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+          runtime->get_memory_manager().get_memory_spaces_for_tier(sirius::accel::tier::DEVICE);
         if (gpu_spaces.empty()) throw internal_exception("Parquet export has no configured GPU");
         duckdb::unique_ptr<duckdb::QueryResult> completion;
         sink->finish(

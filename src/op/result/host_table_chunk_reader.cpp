@@ -22,7 +22,7 @@
 #include <op/result/host_table_chunk_reader.hpp>
 
 // cucascade
-#include <cucascade/cudf/host_data_representation.hpp>
+#include "accel/representations.hpp"
 
 // duckdb
 #include <duckdb/common/types/decimal.hpp>
@@ -375,7 +375,7 @@ void host_table_chunk_reader::column_reader::copy_array(
 // Flat-only overload: the sirius->DuckDB conversion drops nested children.
 host_table_chunk_reader::host_table_chunk_reader(
   duckdb::ClientContext& client_ctx,
-  cucascade::host_data_representation const& host_table,
+  sirius::accel::host_data_representation const& host_table,
   duckdb::vector<sirius::logical_type> const& types_p)
   : host_table_chunk_reader(client_ctx, host_table, sirius::to_duckdb_vec(types_p))
 {
@@ -383,7 +383,7 @@ host_table_chunk_reader::host_table_chunk_reader(
 
 host_table_chunk_reader::host_table_chunk_reader(
   duckdb::ClientContext& client_ctx,
-  cucascade::host_data_representation const& host_table,
+  sirius::accel::host_data_representation const& host_table,
   duckdb::vector<duckdb::LogicalType> const& types_p)
   : _client_ctx(client_ctx), _allocation(host_table.get_host_table()->allocation), _types(types_p)
 {

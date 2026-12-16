@@ -23,7 +23,7 @@
 #include "sirius/exception.hpp"
 #include "transparent/read_view_registry.hpp"
 
-#include <cucascade/data/data_batch.hpp>
+#include "accel/data_batch.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -37,7 +37,7 @@ namespace sirius::op {
 sirius_physical_streaming_source::sirius_physical_streaming_source(
   duckdb::vector<sirius::logical_type> types,
   std::size_t estimated_cardinality,
-  std::shared_ptr<cucascade::shared_data_repository> input_repository,
+  std::shared_ptr<sirius::accel::data_repository> input_repository,
   std::set<exec::sender_id_t> expected_senders,
   std::shared_ptr<sirius::transparent::read_view_registry> read_views,
   scan::scan_contract_id contract_id)
@@ -104,7 +104,7 @@ void sirius_physical_streaming_source::set_pipeline(
   });
 }
 
-bool sirius_physical_streaming_source::push(std::shared_ptr<cucascade::data_batch> batch)
+bool sirius_physical_streaming_source::push(std::shared_ptr<sirius::accel::data_batch> batch)
 {
   return _input->push(std::move(batch));
 }
@@ -137,12 +137,12 @@ std::unique_ptr<operator_data> sirius_physical_streaming_source::get_next_task_i
   auto batch = _input->try_pull();
   if (!batch) return nullptr;
 
-  std::vector<std::shared_ptr<cucascade::data_batch>> batches{std::move(batch)};
+  std::vector<std::shared_ptr<sirius::accel::data_batch>> batches{std::move(batch)};
   return std::make_unique<pipelineable_operator_data>(std::move(batches));
 }
 
 std::unique_ptr<operator_data> sirius_physical_streaming_source::execute(
-  const operator_data& input, ::cuda::stream_ref /*stream*/)
+  const operator_data& input)
 {
   const auto& pod = dynamic_cast<const pipelineable_operator_data&>(input);
   return std::make_unique<pipelineable_operator_data>(pod.get_data_batches());

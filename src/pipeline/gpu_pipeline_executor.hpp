@@ -25,7 +25,7 @@
 #include "pipeline/task_request.hpp"
 #include "telemetry-bridge/gen/quent.hpp"
 
-#include <cucascade/memory/memory_space.hpp>
+#include "accel/memory_space.hpp"
 #include <cucascade/memory/stream_pool.hpp>
 
 #include <atomic>
@@ -78,7 +78,7 @@ class gpu_pipeline_executor : public sirius::parallel::itask_executor {
   explicit gpu_pipeline_executor(
     sirius::exec::query_lifecycle_registry& lifecycle,
     exec::thread_pool_config config,
-    cucascade::memory::memory_space* mem_space,
+    sirius::accel::memory_space* mem_space,
     exec::publisher<std::unique_ptr<task_request>> task_request_publisher,
     sirius::parallel::downgrade_executor* downgrade_executor,
     std::shared_ptr<const telemetry::telemetry_context> telemetry_context);
@@ -168,7 +168,7 @@ class gpu_pipeline_executor : public sirius::parallel::itask_executor {
 
   cucascade::memory::exclusive_stream_pool _stream_pool;
   exec::publisher<std::unique_ptr<task_request>> _task_request_publisher;
-  cucascade::memory::memory_space* _memory_space;
+  sirius::accel::memory_space* _memory_space;
   sirius::parallel::downgrade_executor* _downgrade_executor{nullptr};
   /// Observer of query event transitions.  Never null; see task_creator.
   std::shared_ptr<sirius::event::query_event_publisher> _query_event_publisher{

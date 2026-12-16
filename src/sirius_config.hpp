@@ -27,7 +27,7 @@
 #include "output/parquet_spec.hpp"
 #include "scan_manager/config.hpp"
 
-#include <cucascade/memory/config.hpp>
+#include "accel/accel_memory_config.hpp"
 #include <cucascade/memory/net_topology.hpp>
 #include <cucascade/memory/topology_discovery.hpp>
 
@@ -652,7 +652,7 @@ struct sirius_config {
     return _hw_topology;
   }
 
-  [[nodiscard]] const std::vector<cucascade::memory::memory_space_config>&
+  [[nodiscard]] const std::vector<sirius::accel::memory_space_config>&
   get_memory_space_configs() const noexcept;
 
   [[nodiscard]] const creator::task_creator_config& get_task_creator_config() const noexcept;
@@ -764,7 +764,7 @@ struct sirius_config {
 
   cucascade::memory::system_topology_info _hw_topology{};
   int _gpus_per_query = 0;
-  std::vector<cucascade::memory::memory_space_config> _memory_space_configs;
+  std::vector<sirius::accel::memory_space_config> _memory_space_configs;
   creator::task_creator_config _task_creator_config;
   /// Query admission limit (`sirius.max_concurrent_queries`).
   int _max_concurrent_queries{1};

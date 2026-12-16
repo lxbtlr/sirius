@@ -49,7 +49,7 @@ namespace pipeline {
 gpu_pipeline_executor::gpu_pipeline_executor(
   sirius::exec::query_lifecycle_registry& lifecycle,
   exec::thread_pool_config config,
-  cucascade::memory::memory_space* mem_space,
+  sirius::accel::memory_space* mem_space,
   exec::publisher<std::unique_ptr<task_request>> task_request_publisher,
   sirius::parallel::downgrade_executor* downgrade_executor,
   std::shared_ptr<const telemetry::telemetry_context> telemetry_context)
@@ -292,7 +292,7 @@ void gpu_pipeline_executor::process_task(
 
       reservation.reset();  // release partial reservation before downgrade
 
-      std::unique_ptr<cucascade::memory::reservation> new_reservation;
+      std::unique_ptr<sirius::accel::memory_reservation> new_reservation;
       auto* mem_space = _memory_space;
       size_t freed    = 0;
       std::mutex reservation_mutex;

@@ -33,7 +33,7 @@
 #include <cucascade/io/rest/rest_ioctx.hpp>
 #include <cucascade/io/tls/config.hpp>
 #include <cucascade/io/uring/config.hpp>
-#include <cucascade/memory/config.hpp>
+#include "accel/accel_memory_config.hpp"
 #include <cucascade/memory/cpu_constraints.hpp>
 #include <cucascade/memory/net_topology.hpp>
 #include <cucascade/memory/reservation_manager_configurator.hpp>
@@ -245,8 +245,8 @@ struct host_mem_config {
   // needs a configured downgrade_root_dirs; without one the executor warns and skips.
   double downgrade_trigger_fraction{0.9};
   double downgrade_stop_fraction{0.8};
-  std::size_t block_size{cucascade::memory::default_block_size};
-  std::size_t pool_size{cucascade::memory::default_pool_size};
+  std::size_t block_size{sirius::accel::default_block_size};
+  std::size_t pool_size{sirius::accel::default_pool_size};
   // Omitted: 10% of NUMA RAM in whole pools, capped by the host capacity.
   std::optional<std::size_t> initial_number_pools;
 
@@ -291,11 +291,11 @@ struct disk_mem_config {
 };
 
 uint64_t effective_default_batch_size(
-  const std::vector<cucascade::memory::memory_space_config>& memory_space_configs)
+  const std::vector<sirius::accel::memory_space_config>& memory_space_configs)
 {
   std::optional<uint64_t> min_gpu_capacity;
   for (auto const& space : memory_space_configs) {
-    auto const* gpu = std::get_if<cucascade::memory::gpu_memory_space_config>(&space);
+    auto const* gpu = std::get_if<sirius::accel::device_memory_space_config>(&space);
     if (gpu == nullptr || gpu->memory_capacity == 0) { continue; }
     auto const capacity = static_cast<uint64_t>(gpu->memory_capacity);
     min_gpu_capacity    = min_gpu_capacity ? std::min(*min_gpu_capacity, capacity) : capacity;
@@ -311,7 +311,7 @@ uint64_t effective_default_batch_size(
 }
 
 operator_params operator_defaults_for(
-  const std::vector<cucascade::memory::memory_space_config>& memory_space_configs,
+  const std::vector<sirius::accel::memory_space_config>& memory_space_configs,
   bool use_effective_capacity)
 {
   return operator_params::with_batch_size(use_effective_capacity
@@ -758,7 +758,7 @@ try {
 
   // -- memory spaces listed one by one: all GPU, then host, then disk spaces
   for (auto const& space : user.space.gpu) {
-    cucascade::memory::gpu_memory_space_config cfg;
+    sirius::accel::device_memory_space_config cfg;
     cfg.device_id                  = space.device_id.get();
     cfg.per_stream_reservation     = space.per_stream_reservation.get();
     cfg.reservation_limit_fraction = space.reservation_limit_fraction.get();
@@ -768,7 +768,7 @@ try {
     settings._memory_space_configs.emplace_back(std::move(cfg));
   }
   for (auto const& space : user.space.host) {
-    cucascade::memory::host_memory_space_config cfg;
+    sirius::accel::host_memory_space_config cfg;
     cfg.numa_id                    = space.numa_id.get();
     cfg.reservation_limit_fraction = space.reservation_limit_fraction.get();
     cfg.downgrade_trigger_fraction = space.downgrade_trigger_fraction.get();
@@ -780,7 +780,7 @@ try {
     settings._memory_space_configs.emplace_back(std::move(cfg));
   }
   for (auto const& space : user.space.disk) {
-    cucascade::memory::disk_memory_space_config cfg;
+    sirius::accel::disk_memory_space_config cfg;
     cfg.disk_id         = space.disk_id.get();
     cfg.mount_paths     = space.mount_path.get();
     cfg.memory_capacity = space.memory_capacity.get().count();
@@ -819,8 +819,8 @@ config::user_config effective_user_config(const config::user_config& user,
   std::size_t gpu_spaces = 0;
   std::vector<std::size_t> host_pools;
   for (auto const& space : resolved.get_memory_space_configs()) {
-    if (std::holds_alternative<cucascade::memory::gpu_memory_space_config>(space)) { ++gpu_spaces; }
-    if (auto const* host = std::get_if<cucascade::memory::host_memory_space_config>(&space)) {
+    if (std::holds_alternative<sirius::accel::device_memory_space_config>(space)) { ++gpu_spaces; }
+    if (auto const* host = std::get_if<sirius::accel::host_memory_space_config>(&space)) {
       host_pools.push_back(host->initial_number_pools);
     }
   }
@@ -1005,7 +1005,7 @@ std::size_t default_rest_min_mtu(
 namespace {
 // cuCascade's configurator rejects selections the machine cannot serve (more GPUs than it has, an
 // unknown device id, a host fraction without known NUMA memory): a configuration error.
-std::vector<cucascade::memory::memory_space_config> build_memory_spaces(
+std::vector<sirius::accel::memory_space_config> build_memory_spaces(
   cucascade::memory::reservation_manager_configurator const& builder,
   cucascade::memory::system_topology_info const& topology)
 {
@@ -1053,7 +1053,7 @@ try {
       auto capacity_builder = builder;
       capacity_builder.set_usage_limit_ratio_per_gpu(1.0);
       for (auto const& space : build_memory_spaces(capacity_builder, hw_topology)) {
-        if (auto gpu = std::get_if<cucascade::memory::gpu_memory_space_config>(&space);
+        if (auto gpu = std::get_if<sirius::accel::device_memory_space_config>(&space);
             gpu && *bytes > gpu->memory_capacity) {
           throw configuration_input_error(
             "sirius.memory.gpu.usage_limit_bytes exceeds the capacity of GPU " +
@@ -1063,7 +1063,7 @@ try {
     }
     settings._memory_space_configs = build_memory_spaces(builder, hw_topology);
     for (auto& space : settings._memory_space_configs) {
-      auto* host = std::get_if<cucascade::memory::host_memory_space_config>(&space);
+      auto* host = std::get_if<sirius::accel::host_memory_space_config>(&space);
       if (!host) { continue; }
       if (host_cfg.initial_number_pools.has_value()) {
         host->initial_number_pools = *host_cfg.initial_number_pools;
@@ -1117,7 +1117,7 @@ try {
     settings._memory_space_configs.begin(),
     settings._memory_space_configs.end(),
     [](auto const& space) {
-      return std::holds_alternative<cucascade::memory::gpu_memory_space_config>(space);
+      return std::holds_alternative<sirius::accel::device_memory_space_config>(space);
     }));
   auto const& named    = impl_->explicit_threads;
   // The egress NIC is looked up once, and only when a value derived from it is unnamed: the REST
@@ -1333,7 +1333,7 @@ void sirius_config::derive_uring_scan_budget()
   _scan_manager_config.uring.n_max_concurrent_scans = derived;
 }
 
-const std::vector<cucascade::memory::memory_space_config>& sirius_config::get_memory_space_configs()
+const std::vector<sirius::accel::memory_space_config>& sirius_config::get_memory_space_configs()
   const noexcept
 {
   return _memory_space_configs;

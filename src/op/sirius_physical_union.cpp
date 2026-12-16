@@ -93,8 +93,7 @@ sirius_physical_union::get_sources() const
   return result;
 }
 
-std::unique_ptr<operator_data> sirius_physical_union::execute(const operator_data& input_data,
-                                                              ::cuda::stream_ref /*stream*/)
+std::unique_ptr<operator_data> sirius_physical_union::execute(const operator_data& input_data)
 {
   nvtx3::scoped_range nvtx_range{"sirius_physical_union::execute"};
   // get_next_task_input_data already popped the batch; forward it as the owned batch (idle at
@@ -200,7 +199,7 @@ std::unique_ptr<operator_data> sirius_physical_union::get_next_task_input_data()
   auto batch = p->repo->pop_next_data_batch();
   if (!batch) { return nullptr; }
 
-  std::vector<std::shared_ptr<::cucascade::data_batch>> popped;
+  std::vector<std::shared_ptr<::sirius::accel::data_batch>> popped;
   popped.push_back(std::move(batch));
   auto input = std::make_unique<pipelineable_operator_data>(std::move(popped));
 

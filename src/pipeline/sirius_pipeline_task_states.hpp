@@ -22,7 +22,7 @@
 #include "pipeline/pipeline_memory_history.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 
-#include <cucascade/memory/memory_reservation.hpp>
+#include "accel/memory_reservation.hpp"
 
 #include <memory>
 #include <optional>
@@ -76,7 +76,7 @@ class sirius_pipeline_task_global_state : public sirius::parallel::itask_global_
   explicit sirius_pipeline_task_global_state(
     std::shared_ptr<sirius_pipeline> pipeline,
     std::shared_ptr<const telemetry::telemetry_context> telemetry_context,
-    cucascade::memory::memory_space const* host_staging_space = nullptr)
+    sirius::accel::memory_space const* host_staging_space = nullptr)
   {
     // TODO(dhruv9vats): the pipeline must to valid at construction; fix tests that break
     // this contract.
@@ -88,7 +88,7 @@ class sirius_pipeline_task_global_state : public sirius::parallel::itask_global_
     _telemetry_context  = std::move(telemetry_context);
   }
 
-  [[nodiscard]] cucascade::memory::memory_space const* get_host_staging_space() const noexcept
+  [[nodiscard]] sirius::accel::memory_space const* get_host_staging_space() const noexcept
   {
     return _host_staging_space;
   }
@@ -182,7 +182,7 @@ class sirius_pipeline_task_global_state : public sirius::parallel::itask_global_
   }
 
  private:
-  cucascade::memory::memory_space const* _host_staging_space = nullptr;
+  sirius::accel::memory_space const* _host_staging_space = nullptr;
   std::shared_ptr<sirius_pipeline> _pipeline;  ///< Shared pointer to the GPU pipeline to execute
   /// Test fallback when @c _pipeline is null.
   pipeline_memory_history _detached_memory_history;
@@ -215,10 +215,10 @@ class sirius_pipeline_task_local_state : public parallel::itask_local_state {
    * This method transfers ownership of the reservation to the caller.
    * After calling this method, the task no longer holds a reservation.
    *
-   * @return std::unique_ptr<cucascade::memory::reservation> The released reservation,
+   * @return std::unique_ptr<sirius::accel::memory_reservation> The released reservation,
    *         or nullptr if no reservation was held.
    */
-  std::unique_ptr<cucascade::memory::reservation> release_reservation()
+  std::unique_ptr<sirius::accel::memory_reservation> release_reservation()
   {
     return std::move(_reservation);
   }
@@ -231,7 +231,7 @@ class sirius_pipeline_task_local_state : public parallel::itask_local_state {
    *
    * @param res The memory reservation to set (ownership transferred to the task)
    */
-  void set_reservation(std::unique_ptr<cucascade::memory::reservation> res)
+  void set_reservation(std::unique_ptr<sirius::accel::memory_reservation> res)
   {
     _reservation = std::move(res);
     if (_reservation) {
@@ -251,7 +251,7 @@ class sirius_pipeline_task_local_state : public parallel::itask_local_state {
    * @param res  The memory reservation to set (ownership transferred to the task)
    * @param info The pre-computed reservation size breakdown
    */
-  void set_reservation(std::unique_ptr<cucascade::memory::reservation> res,
+  void set_reservation(std::unique_ptr<sirius::accel::memory_reservation> res,
                        reservation_size_info info)
   {
     set_reservation(std::move(res));
@@ -271,7 +271,7 @@ class sirius_pipeline_task_local_state : public parallel::itask_local_state {
    *
    * @return Pointer to the reservation, or nullptr if none is held.
    */
-  cucascade::memory::reservation* reservation() noexcept { return _reservation.get(); }
+  sirius::accel::memory_reservation* reservation() noexcept { return _reservation.get(); }
 
   /**
    * @brief Get the basis for estimating task memory consumption.
@@ -293,7 +293,7 @@ class sirius_pipeline_task_local_state : public parallel::itask_local_state {
    */
   sirius_pipeline_task_local_state() = default;
 
-  std::unique_ptr<cucascade::memory::reservation>
+  std::unique_ptr<sirius::accel::memory_reservation>
     _reservation;  ///< Memory reservation for GPU resources
   std::size_t _reservation_bytes = 0;
   std::optional<reservation_size_info> _reservation_size_info;  ///< Cached estimation breakdown

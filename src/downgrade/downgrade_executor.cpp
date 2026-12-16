@@ -43,12 +43,12 @@
 namespace sirius {
 namespace parallel {
 
-static std::string tier_to_string(cucascade::memory::Tier tier)
+static std::string tier_to_string(sirius::accel::tier tier)
 {
   switch (tier) {
-    case cucascade::memory::Tier::GPU: return "GPU";
-    case cucascade::memory::Tier::HOST: return "HOST";
-    case cucascade::memory::Tier::DISK: return "DISK";
+    case sirius::accel::tier::DEVICE: return "GPU";
+    case sirius::accel::tier::HOST: return "HOST";
+    case sirius::accel::tier::DISK: return "DISK";
     default: return "UNKNOWN";
   }
 }
@@ -57,9 +57,9 @@ downgrade_executor::downgrade_executor(
   sirius::exec::query_lifecycle_registry& lifecycle,
   exec::downgrade_executor_config config,
   sirius::data::data_repository_manager_registry& data_repo_registry,
-  cucascade::memory::memory_space_id space_id,
-  cucascade::memory::memory_space* memory_space,
-  sirius::memory::sirius_memory_reservation_manager& reservation_manager,
+  sirius::accel::memory_space_id space_id,
+  sirius::accel::memory_space* memory_space,
+  sirius::accel::reservation_manager& reservation_manager,
   sirius::exec::multi_index_priority_queue<sirius::parallel::itask>* pipeline_task_queue)
   : _query_lifecycle(lifecycle),
     _config(std::move(config)),
@@ -107,7 +107,7 @@ void downgrade_executor::start()
   // is CPU-side).
   {
     int device_id = 0;
-    if (_space_id.tier == cucascade::memory::Tier::GPU && _memory_space) {
+    if (_space_id.tier == sirius::accel::tier::DEVICE && _memory_space) {
       device_id = _memory_space->get_device_id();
     }
     _stream_pool = std::make_unique<cucascade::memory::exclusive_stream_pool>(
@@ -117,7 +117,7 @@ void downgrade_executor::start()
   _request_queue.reactivate();
 
   sirius::exec::invocable<void()> per_thread_init = nullptr;
-  if (_memory_space && _space_id.tier == cucascade::memory::Tier::GPU) {
+  if (_memory_space && _space_id.tier == sirius::accel::tier::DEVICE) {
     auto device_id  = _memory_space->get_device_id();
     per_thread_init = [device_id]() {
       // Pin each worker to its GPU; silent failure leaks downgrade memcpys
@@ -268,8 +268,8 @@ void downgrade_executor::processing_loop()
     };
     target_tier_stats host_target_stats, disk_target_stats;
 
-    cucascade::memory::memory_space* source_space = nullptr;
-    std::vector<const cucascade::memory::memory_space*> target_spaces;
+    sirius::accel::memory_space* source_space = nullptr;
+    std::vector<const sirius::accel::memory_space*> target_spaces;
     size_t host_end_idx      = 0;
     bool disk_not_configured = false;
     std::mutex failed_pipeline_candidates_mutex;
@@ -325,17 +325,17 @@ void downgrade_executor::processing_loop()
       // Build the target list: a GPU-source executor spills to the HOST spaces, then DISK; a
       // HOST-source executor spills to DISK only. When preferred_numa_node is set, the matching
       // HOST space(s) are moved to the front so cand->convert() tries the NUMA-local space first.
-      if (_space_id.tier == cucascade::memory::Tier::GPU) {
+      if (_space_id.tier == sirius::accel::tier::DEVICE) {
         auto host_span =
-          _reservation_manager.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+          _reservation_manager.get_memory_spaces_for_tier(sirius::accel::tier::HOST);
         // Copy span -> vector before reordering: the span is a view into the manager's
         // internal storage, and stable_partition would otherwise mutate it in place.
-        std::vector<const cucascade::memory::memory_space*> host_spaces(host_span.begin(),
+        std::vector<const sirius::accel::memory_space*> host_spaces(host_span.begin(),
                                                                         host_span.end());
         if (auto pref = _config.preferred_numa_node; pref.has_value()) {
           std::stable_partition(host_spaces.begin(),
                                 host_spaces.end(),
-                                [pref_numa = *pref](const cucascade::memory::memory_space* s) {
+                                [pref_numa = *pref](const sirius::accel::memory_space* s) {
                                   return s != nullptr &&
                                          static_cast<int>(s->get_device_id()) == pref_numa;
                                 });
@@ -346,7 +346,7 @@ void downgrade_executor::processing_loop()
       }
       host_end_idx = target_spaces.size();
       auto disk_spaces =
-        _reservation_manager.get_memory_spaces_for_tier(cucascade::memory::Tier::DISK);
+        _reservation_manager.get_memory_spaces_for_tier(sirius::accel::tier::DISK);
       disk_not_configured = disk_spaces.empty();
       for (auto* ds : disk_spaces) {
         target_spaces.push_back(ds);
@@ -359,7 +359,7 @@ void downgrade_executor::processing_loop()
       // === TIER 0: default-local fs_cache (HOST only, idle chunks first) ===
       // Return unused staging buffers before spilling repository data. Credit both the
       // completed and planned totals so byte-target requests do not over-dispatch batches.
-      if (_space_id.tier == cucascade::memory::Tier::HOST && _fs_cache &&
+      if (_space_id.tier == sirius::accel::tier::HOST && _fs_cache &&
           !predicate_satisfied(req.get()) && !target_completed()) {
         auto const target =
           req->target_bytes.has_value()
@@ -509,7 +509,7 @@ void downgrade_executor::processing_loop()
       // threshold usually brings them straight back. Only demand requests, which a pipeline is
       // blocked on, take GPU inputs from queued tasks.
       bool const tier2_allowed =
-        !req->is_monitor_request || _space_id.tier != cucascade::memory::Tier::GPU;
+        !req->is_monitor_request || _space_id.tier != sirius::accel::tier::DEVICE;
       if (can_convert && tier2_allowed && !req->satisfied.load() && !target_completed() &&
           _pipeline_task_queue) {
         size_t max_tasks_to_convert = _pipeline_task_queue->size();
@@ -613,7 +613,7 @@ void downgrade_executor::processing_loop()
     // === TIER 3: default-local fs_cache (HOST only, forced final pass) ===
     // Only a known, still-unmet byte target justifies dropping subscribed cache warmth.
     // All workers have settled, so the deficit reflects actual rather than planned releases.
-    if (!dispatch_error && _space_id.tier == cucascade::memory::Tier::HOST && _fs_cache &&
+    if (!dispatch_error && _space_id.tier == sirius::accel::tier::HOST && _fs_cache &&
         req->target_bytes.has_value() && !predicate_satisfied(req.get()) && !target_completed()) {
       try {
         auto const remaining =
@@ -757,12 +757,12 @@ std::size_t downgrade_executor::reclaim_fs_cache(cucascade::io::cache::reclaim_m
 
 bool downgrade_executor::has_disk_tier() const
 {
-  return !_reservation_manager.get_memory_spaces_for_tier(cucascade::memory::Tier::DISK).empty();
+  return !_reservation_manager.get_memory_spaces_for_tier(sirius::accel::tier::DISK).empty();
 }
 
 bool downgrade_executor::has_viable_downgrade_target() const
 {
-  using cucascade::memory::Tier;
+  using sirius::accel::tier;
 
   // DISK is an effectively unbounded sink and a valid target for any source tier.
   if (has_disk_tier()) { return true; }
@@ -787,7 +787,7 @@ bool downgrade_executor::has_viable_downgrade_target() const
     if (!hs) { continue; }
     // The manager owns these spaces mutably; the span just exposes them as const. make_reservation
     // mutates accounting, so we need a mutable handle.
-    auto* host         = const_cast<cucascade::memory::memory_space*>(hs);
+    auto* host         = const_cast<sirius::accel::memory_space*>(hs);
     size_t probe_bytes = 1;
     if (const auto* chunked = host->get_chunked_resource_info()) {
       probe_bytes = chunked->max_chunk_bytes();
@@ -818,7 +818,7 @@ void downgrade_executor::monitor_loop()
   // reservation, IO staging). Back off exponentially after such a request, from monitor_period
   // up to a cap. This is a timer rather than a latch: a reader unpinning a chunk makes it
   // reclaimable without changing anything the monitor can observe.
-  bool const host_source = _space_id.tier == cucascade::memory::Tier::HOST;
+  bool const host_source = _space_id.tier == sirius::accel::tier::HOST;
   auto const backoff_cap = std::max(_config.monitor_period, std::chrono::milliseconds{1000});
   auto backoff           = std::chrono::milliseconds::zero();
   auto next_request      = std::chrono::steady_clock::time_point{};

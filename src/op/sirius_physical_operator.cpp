@@ -16,7 +16,7 @@
 
 #include "op/sirius_physical_operator.hpp"
 
-#include "cucascade/utils/overloaded.hpp"
+#include "util/overloaded.hpp"
 #include "log/logging.hpp"
 #include "pipeline/batch_lock_utils.hpp"
 #include "pipeline/sirius_meta_pipeline.hpp"
@@ -24,7 +24,7 @@
 #include "sirius/exception.hpp"
 #include "telemetry/data_batch_probe.hpp"
 
-#include <cucascade/data/data_batch.hpp>
+#include "accel/data_batch.hpp"
 
 #include <algorithm>
 #include <memory>
@@ -82,7 +82,7 @@ void pipelineable_operator_data::adopt_row_identity(pipelineable_operator_data c
 
 std::unique_ptr<pipelineable_operator_data>
 pipelineable_operator_data::with_batches_preserving_rows(
-  std::vector<std::shared_ptr<::cucascade::data_batch>> batches) const
+  std::vector<std::shared_ptr<::sirius::accel::data_batch>> batches) const
 {
   auto replacement = std::make_unique<pipelineable_operator_data>(std::move(batches));
   replacement->adopt_row_identity(*this);
@@ -100,25 +100,25 @@ void partitioned_operator_data::adopt_partition_identity(partitioned_operator_da
 }
 
 std::unique_ptr<pipelineable_operator_data> partitioned_operator_data::with_batches_preserving_rows(
-  std::vector<std::shared_ptr<::cucascade::data_batch>> batches) const
+  std::vector<std::shared_ptr<::sirius::accel::data_batch>> batches) const
 {
   auto replacement = std::make_unique<partitioned_operator_data>(std::move(batches));
   replacement->adopt_partition_identity(*this);
   return replacement;
 }
 
-const std::vector<std::shared_ptr<::cucascade::data_batch>>&
+const std::vector<std::shared_ptr<::sirius::accel::data_batch>>&
 pipelineable_operator_data::get_data_batches() const
 {
   return _data_batches;
 }
 
-std::vector<::cucascade::read_only_data_batch> pipelineable_operator_data::get_read_only_batches()
+std::vector<::sirius::accel::read_only_data_batch> pipelineable_operator_data::get_read_only_batches()
   const
 {
   if (_read_only_data_batches.has_value()) { return *_read_only_data_batches; }
 
-  std::vector<::cucascade::read_only_data_batch> ro_batches;
+  std::vector<::sirius::accel::read_only_data_batch> ro_batches;
   ro_batches.reserve(_data_batches.size());
   for (const auto& batch : _data_batches) {
     if (batch) {
@@ -140,11 +140,11 @@ pipelineable_operator_data::forward_with_read_only_locks(std::optional<std::size
 
 std::unique_ptr<pipelineable_operator_data>
 pipelineable_operator_data::forward_with_read_only_locks(
-  std::vector<std::shared_ptr<::cucascade::data_batch>> batches,
+  std::vector<std::shared_ptr<::sirius::accel::data_batch>> batches,
   std::optional<std::size_t> position) const
 {
   auto const forwarded = get_read_only_batches();
-  std::vector<::cucascade::read_only_data_batch> handles;
+  std::vector<::sirius::accel::read_only_data_batch> handles;
   handles.reserve(batches.size());
   for (auto const& batch : batches) {
     auto const it = std::find(_data_batches.begin(), _data_batches.end(), batch);
@@ -161,11 +161,11 @@ pipelineable_operator_data::forward_with_read_only_locks(
 }
 
 void pipelineable_operator_data::prepare_for_processing(
-  const ::cucascade::memory::memory_space* requested_memory_space, ::cuda::stream_ref stream)
+  const ::sirius::accel::memory_space* requested_memory_space)
 {
   remove_read_only_lock();
 
-  std::vector<cucascade::read_only_data_batch> ro_batches;
+  std::vector<sirius::accel::read_only_data_batch> ro_batches;
   ro_batches.reserve(_data_batches.size());
 
   for (std::size_t position = 0; position < _data_batches.size(); ++position) {
@@ -176,11 +176,11 @@ void pipelineable_operator_data::prepare_for_processing(
     }
     try {
       if (std::optional<pipeline::lock_and_prepare_batch_result> maybe_result =
-            pipeline::lock_and_prepare_batch(batch, requested_memory_space, stream)) {
+            pipeline::lock_and_prepare_batch(batch, requested_memory_space)) {
         pipeline::lock_and_prepare_batch_result result = *maybe_result;
 
         std::visit(
-          cucascade::utils::overloaded{
+          sirius::util::overloaded{
             [&ro_batches](pipeline::lock_to_existing_batch& result) {
               ro_batches.push_back(std::move(result.ro_lock));
             },
@@ -386,7 +386,7 @@ sirius_physical_operator::port* sirius_physical_operator::get_port(std::string_v
                            " existing ports are: " + ports_string);
 }
 
-void sirius_physical_operator::sink(const operator_data& output_data, ::cuda::stream_ref stream)
+void sirius_physical_operator::sink(const operator_data& output_data)
 {
   auto& pipelineable_output = dynamic_cast<const pipelineable_operator_data&>(output_data);
   auto position             = pipelineable_output.get_position();
@@ -406,21 +406,20 @@ void sirius_physical_operator::sink(const operator_data& output_data, ::cuda::st
   }
 }
 
-std::unique_ptr<operator_data> sirius_physical_operator::execute(const operator_data& input_data,
-                                                                 ::cuda::stream_ref stream)
+std::unique_ptr<operator_data> sirius_physical_operator::execute(const operator_data& input_data)
 {
   // not doing anything for now
   return std::make_unique<pipelineable_operator_data>(
-    std::vector<std::shared_ptr<::cucascade::data_batch>>{});
+    std::vector<std::shared_ptr<::sirius::accel::data_batch>>{});
 }
 
 void sirius_physical_operator::on_input_batch_pushed(std::string_view /*port_id*/,
-                                                     ::cucascade::data_batch& /*batch*/)
+                                                     ::sirius::accel::data_batch& /*batch*/)
 {
 }
 
 void sirius_physical_operator::push_data_batch_partitioned(
-  std::string_view port_id, std::shared_ptr<cucascade::data_batch> batch, std::size_t partition_idx)
+  std::string_view port_id, std::shared_ptr<sirius::accel::data_batch> batch, std::size_t partition_idx)
 {
   auto* p = get_port(port_id);
   if (p && p->repo) {
@@ -430,7 +429,7 @@ void sirius_physical_operator::push_data_batch_partitioned(
 }
 
 void sirius_physical_operator::push_data_batch(std::string_view port_id,
-                                               std::shared_ptr<::cucascade::data_batch> batch)
+                                               std::shared_ptr<::sirius::accel::data_batch> batch)
 {
   auto* p = get_port(port_id);
   if (p && p->repo) {
@@ -441,7 +440,7 @@ void sirius_physical_operator::push_data_batch(std::string_view port_id,
 
 void sirius_physical_operator::push_data_batch_at_position(
   std::string_view port_id,
-  std::shared_ptr<::cucascade::data_batch> batch,
+  std::shared_ptr<::sirius::accel::data_batch> batch,
   std::size_t position,
   std::size_t partition_idx)
 {
@@ -509,7 +508,7 @@ std::unique_ptr<operator_data> sirius_physical_operator::get_next_task_input_dat
 {
   // take one data batch from each port and schedule a task (a task takes one data batch from each
   // port), do this repeatedly until all ports are empty
-  std::vector<::std::shared_ptr<::cucascade::data_batch>> input_batch;
+  std::vector<::std::shared_ptr<::sirius::accel::data_batch>> input_batch;
   std::optional<std::size_t> position;
   for (auto& [port_name, port_ptr] : ports) {
     if (!port_ptr->repo) { continue; }  // dependency-only port; nothing to pop

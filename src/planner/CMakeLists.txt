@@ -41,4 +41,4 @@ target_sources(
           sirius_plan_set_operation.cpp
           sirius_plan_sort_exchange.cpp
           sirius_plan_top_n.cpp
-          )  # [upmem-strip] removed sources: sirius_plan_window.cpp
+          )

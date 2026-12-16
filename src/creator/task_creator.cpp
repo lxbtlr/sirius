@@ -27,8 +27,8 @@
 #include "planner/query_index.hpp"
 #include "sirius/exception.hpp"
 
-#include <cucascade/memory/common.hpp>
-#include <cucascade/memory/memory_space.hpp>
+#include "accel/tier.hpp"
+#include "accel/memory_space.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -46,7 +46,7 @@ namespace sirius::creator {
 
 task_creator::task_creator(sirius::exec::query_lifecycle_registry& lifecycle,
                            task_creator_config config,
-                           sirius::memory::sirius_memory_reservation_manager& mem_res_mgr,
+                           sirius::accel::reservation_manager& mem_res_mgr,
                            std::shared_ptr<const sirius::memory::topology_index> topology_index)
   : _query_lifecycle(lifecycle),
     _running(false),
@@ -149,7 +149,7 @@ void task_creator::prepare_for_query(const sirius::planner::query& query,
   state->completion_handler = handler;
 
   auto pipeline_priorities = compute_pipeline_priorities(query);
-  auto const host_spaces   = _mem_res_mgr.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+  auto const host_spaces   = _mem_res_mgr.get_memory_spaces_for_tier(sirius::accel::tier::HOST);
   auto const* host_staging_space = host_spaces.empty() ? nullptr : host_spaces.front();
 
   // Filled once, here, and never mutated afterwards: task-creation workers read it without a
@@ -693,7 +693,7 @@ void task_creator::manager_loop()
           try {
             // Get what we need to create the task
             auto pipeline = node->get_pipeline();
-            std::vector<cucascade::shared_data_repository*> destination_data_repositories;
+            std::vector<sirius::accel::data_repository*> destination_data_repositories;
 
             for (const auto& port_info : pipeline->get_next_ports_after_sink()) {
               destination_data_repositories.push_back(
@@ -748,9 +748,9 @@ void task_creator::manager_loop()
                     auto* space = ro.get_memory_space();
                     if (!space || !ro.get_data()) { continue; }
                     auto size = ro.get_data()->get_size_in_bytes();
-                    if (space->get_tier() == cucascade::memory::Tier::GPU) {
+                    if (space->get_tier() == sirius::accel::tier::DEVICE) {
                       gpu_bytes[space->get_device_id()] += size;
-                    } else if (space->get_tier() == cucascade::memory::Tier::HOST) {
+                    } else if (space->get_tier() == sirius::accel::tier::HOST) {
                       // Key by the host space's NUMA node verbatim; topology_index
                       // groups GPUs under that same key (including the -1 "unknown"
                       // sentinel for non-NUMA / single-NUMA hosts), so gpus_of()
@@ -775,7 +775,7 @@ void task_creator::manager_loop()
                                                      })
                                       ->first;
                     auto const local = sirius::memory::admitted_local_gpus(
-                      _topology_index->gpus_of(top_host), query_state->active_gpu_ids);
+                      _topology_index->devices_of(top_host), query_state->active_gpu_ids);
                     preferred_device_id = _numa_affinity.next_gpu(top_host, local);
                   }
                   SIRIUS_LOG_DEBUG(
@@ -802,12 +802,12 @@ void task_creator::manager_loop()
                       auto ro     = cached->get_cached_batch()->to_read_only();
                       auto* space = ro.get_memory_space();
                       if (space) {
-                        if (space->get_tier() == cucascade::memory::Tier::GPU) {
+                        if (space->get_tier() == sirius::accel::tier::DEVICE) {
                           // The chunk's own GPU, or the next admitted GPU in rotation
                           // when the query was not admitted to it.
                           preferred_device_id = _resident_placement.gpu_for_home(
                             space->get_device_id(), query_state->active_gpu_ids);
-                        } else if (space->get_tier() == cucascade::memory::Tier::HOST &&
+                        } else if (space->get_tier() == sirius::accel::tier::HOST &&
                                    _topology_index) {
                           // tier='host' pinned chunks carry a NUMA-local host
                           // memory_space; map back through the topology index to
@@ -819,7 +819,7 @@ void task_creator::manager_loop()
                           // admitted GPU on that NUMA node the chunk gets no preference here.
                           auto const host  = space->get_device_id();
                           auto const local = sirius::memory::admitted_local_gpus(
-                            _topology_index->gpus_of(host), query_state->active_gpu_ids);
+                            _topology_index->devices_of(host), query_state->active_gpu_ids);
                           preferred_device_id = _numa_affinity.next_gpu(host, local);
                         }
                         SIRIUS_LOG_DEBUG(

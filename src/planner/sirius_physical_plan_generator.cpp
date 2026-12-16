@@ -579,7 +579,7 @@ std::shared_ptr<const sirius::op::scan::IcebergDeleteData> load_scan_delete_payl
   if (discovery.equality_delete_entries.empty())
     return sirius::op::scan::load_delete_payload(context, table_path, ioctx, discovery);
   auto const spaces =
-    sirius_ctx.get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+    sirius_ctx.get_memory_manager().get_memory_spaces_for_tier(sirius::accel::tier::DEVICE);
   // Admission takes a prefix of the sorted GPUs no longer than `topology.gpus_per_query`, then
   // may shorten it by an estimate that needs the finished plan. No task runs past that prefix,
   // and the tables of the GPUs the estimate leaves out are released when it is made.
@@ -623,7 +623,7 @@ std::shared_ptr<const sirius::op::scan::IcebergDeleteData> load_scan_delete_payl
   // several spaces would hold copies that are never probed.
   for (auto const device_id : admissible) {
     auto const* space =
-      sirius_ctx.get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, device_id);
+      sirius_ctx.get_memory_manager().get_memory_space(sirius::accel::tier::DEVICE, device_id);
     rmm::cuda_device_id const device{device_id};
     rmm::cuda_set_device_raii device_guard{device};
     streams.push_back(sirius::memory::runtime_stream_pool::acquire(*space));
@@ -968,7 +968,7 @@ void prepare_scan_statement(sirius::op::sirius_physical_operator& root,
   std::string_view refusal_cause = {};
   if (dv_eligible || required) {
     auto spaces =
-      sirius_ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+      sirius_ctx->get_memory_manager().get_memory_spaces_for_tier(sirius::accel::tier::HOST);
     if (spaces.empty()) {
       if (required) refusal_cause = "no HOST memory space";
     } else {
@@ -2689,7 +2689,7 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
       describe_into->scans = std::move(lists.state->made);
       return;
     }
-    auto* gpu = sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0);
+    auto* gpu = sirius_ctx->get_memory_manager().get_memory_space(sirius::accel::tier::DEVICE, 0);
     sirius::planner::distribute_plan(
       plan,
       sirius_ctx->get_exchange_service(op_params),

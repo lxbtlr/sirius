@@ -46,11 +46,10 @@
 
 #include <api/compressed_table_io.hpp>
 #include <api/simpatico_codegen.hpp>
-#include <cucascade/cudf/gpu_data_representation.hpp>
-#include <cucascade/cudf/host_data_representation.hpp>
+#include "accel/representations.hpp"
 #include <cucascade/io/io_context.hpp>
-#include <cucascade/memory/common.hpp>
-#include <cucascade/memory/memory_space.hpp>
+#include "accel/tier.hpp"
+#include "accel/memory_space.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -139,8 +138,7 @@ namespace {
 /// still alive, after the D2H conversion has been enqueued on the same stream.
 using pin_batch_sink =
   std::function<void(std::unique_ptr<cudf::table>,
-                     cucascade::memory::memory_space* target,
-                     ::cuda::stream_ref stream,
+                     sirius::accel::memory_space* target,
                      std::vector<pinned_column_storage_meta> column_storage,
                      std::vector<duckdb::unique_ptr<duckdb::BaseStatistics>> chunk_stats)>;
 
@@ -151,7 +149,6 @@ struct narrowed_pin_chunk {
 
 narrowed_pin_chunk narrow_pin_chunk(std::unique_ptr<cudf::table> table,
                                     duckdb::vector<duckdb::LogicalType> const& column_types,
-                                    ::cuda::stream_ref stream,
                                     rmm::device_async_resource_ref mr)
 {
   if (column_types.size() != static_cast<std::size_t>(table->num_columns())) {
@@ -164,12 +161,12 @@ narrowed_pin_chunk narrow_pin_chunk(std::unique_ptr<cudf::table> table,
   for (std::size_t column_idx = 0; column_idx < columns.size(); ++column_idx) {
     auto const logical = sirius::from_duckdb(column_types[column_idx]);
     auto const range =
-      compute_exact_numeric_range(columns[column_idx]->view(), logical, stream, mr);
+      compute_exact_numeric_range(columns[column_idx]->view(), logical, mr);
     if (!range) { continue; }
     auto target = choose_narrow_physical_type(logical, *range);
     if (!target || columns[column_idx]->type() == *target) { continue; }
     auto const actual   = columns[column_idx]->type();
-    columns[column_idx] = cast_through_rep(columns[column_idx]->view(), *target, stream, mr);
+    columns[column_idx] = cast_through_rep(columns[column_idx]->view(), *target, mr);
     narrowed_columns[column_idx] = true;
     SIRIUS_LOG_DEBUG("[compressed_materialization] pin column {} narrowed: {} -> {}",
                      column_idx,
@@ -190,7 +187,7 @@ narrowed_pin_chunk narrow_pin_chunk(std::unique_ptr<cudf::table> table,
 ///         (empty when the probe was not asked for).
 std::vector<late_mat::unique_verdict> materialize_pin_batches(
   op::scan::gpu_ingestible& ingestible,
-  std::span<cucascade::memory::memory_space* const> gpu_spaces,
+  std::span<sirius::accel::memory_space* const> gpu_spaces,
   cucascade::io::ioctx& io_ctx,
   duckdb::vector<duckdb::LogicalType> const& pinned_column_types,
   pin_materialization_options options,
@@ -205,7 +202,7 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
   // by insert_pinned_entry's column merge. Host pins override selection with the scan
   // manager's persistent, host-interleaved cursor. Both return actual device ids.
   std::vector<int> device_ids;
-  std::unordered_map<int, cucascade::memory::memory_space*> space_by_device;
+  std::unordered_map<int, sirius::accel::memory_space*> space_by_device;
   device_ids.reserve(gpu_spaces.size());
   for (auto* sp : gpu_spaces) {
     device_ids.push_back(sp->get_device_id());
@@ -241,7 +238,7 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
   // outright if the pin spreads across devices.
   // The reservations are declared first, so a retained chunk is always freed before the
   // reservation it was allocated from is released.
-  std::vector<std::vector<std::unique_ptr<cucascade::memory::reservation>>> exact_reservations(
+  std::vector<std::vector<std::unique_ptr<sirius::accel::memory_reservation>>> exact_reservations(
     options.probe_unique_columns.size());
   std::vector<std::vector<std::unique_ptr<cudf::column>>> exact_chunks(
     options.probe_unique_columns.size());
@@ -312,8 +309,8 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
     auto tbl = late_mat::retry_after_releasing_optional(
       [&] {
         auto materialized = ingestible.materialize_metadata_to_table(
-          *batch, *target, stream, false, nullptr, options.expression_policy);
-        return materialized.table.release(stream, target->get_default_allocator());
+          *batch, *target, false, nullptr, options.expression_policy);
+        return materialized.table.release(target->get_default_allocator());
       },
       [&] {
         if (exact_total_bytes == 0) { return false; }
@@ -339,7 +336,7 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
     std::vector<bool> narrowed_columns(static_cast<std::size_t>(tbl->num_columns()), false);
     if (options.capture_chunk_stats && !pinned_column_types.empty()) {
       chunk_stats = scan_manager::compute_pinned_chunk_stats(
-        tbl->view(), pinned_column_types, stream, target->get_default_allocator());
+        tbl->view(), pinned_column_types, target->get_default_allocator());
     }
     // The exact stage needs every chunk of a column on one device. Tell the probe before it looks
     // at this chunk, so that it does not sort it for a column only the exact stage could settle.
@@ -374,7 +371,7 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
       // The probe may sort a chunk of a column; hold a reservation for each sort, and
       // let the probe drop the column when the memory space cannot grant one.
       decltype(target->make_reservation_or_null(std::size_t{})) sort_reservation;
-      unique_probe.observe(tbl->view(), stream, [&](std::size_t bytes) {
+      unique_probe.observe(tbl->view(), [&](std::size_t bytes) {
         // The sort before this one is over. Its pledge goes back first, so that a column's
         // request never has to fit beside the one before it: a string chunk's is far larger than
         // an integer key's.
@@ -458,7 +455,6 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
             // counted again on top of it.
             exact_chunks[i].push_back(
               std::make_unique<cudf::column>(tbl->view().column(static_cast<cudf::size_type>(i)),
-                                             stream,
                                              reservation->get_memory_resource()));
           } catch (std::exception const& e) {
             // A failed copy must cost the optimization, never the pin.
@@ -483,7 +479,7 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
     }
     if (options.enable_compressed_materialization) {
       auto narrowed = narrow_pin_chunk(
-        std::move(tbl), pinned_column_types, stream, target->get_default_allocator());
+        std::move(tbl), pinned_column_types, target->get_default_allocator());
       tbl              = std::move(narrowed.table);
       narrowed_columns = std::move(narrowed.columns);
     }
@@ -497,7 +493,7 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
                                 narrowed_columns[static_cast<std::size_t>(i)],
                                 native_types[static_cast<std::size_t>(i)]});
     }
-    on_batch(std::move(tbl), target, stream, std::move(column_storage), std::move(chunk_stats));
+    on_batch(std::move(tbl), target, std::move(column_storage), std::move(chunk_stats));
   };
 
   while (!ingestible.has_processed_all_metadata()) {
@@ -675,7 +671,6 @@ void record_string_dictionaries(simpatico::compressed_table const& ct,
 template <typename StageFn>
 bool compress_and_stage_batch(cudf::table const& tbl,
                               compression_pin_config const& compression,
-                              ::cuda::stream_ref stream,
                               std::string_view log_tag,
                               StageFn&& stage)
 {
@@ -692,7 +687,7 @@ bool compress_and_stage_batch(cudf::table const& tbl,
   if (plan.empty()) {
     bool all_stored = true;
     for (auto const& column : tbl.view()) {
-      auto column_plan = sirius::compression::default_pin_plan(column, stream);
+      auto column_plan = sirius::compression::default_pin_plan(column);
       all_stored       = all_stored && column_plan == "input -> identity\n";
       if (!plan.empty()) { plan += "---\n"; }
       plan += column_plan;
@@ -716,7 +711,7 @@ bool compress_and_stage_batch(cudf::table const& tbl,
   std::vector<simpatico::payload_buffer_ref> buffers;
   std::uint64_t payload_bytes = 0;
   const std::string hdr_err =
-    simpatico::build_compressed_table_header(ct, header, buffers, payload_bytes, stream);
+    simpatico::build_compressed_table_header(ct, header, buffers, payload_bytes);
   if (!hdr_err.empty()) { throw std::runtime_error("build_compressed_table_header: " + hdr_err); }
 
   // Keep the compressed form only if it saves enough: compare the total compressed
@@ -763,7 +758,7 @@ bool compress_and_stage_batch(cudf::table const& tbl,
 
 materialized_pin materialize_all_batches(
   op::scan::gpu_ingestible& ingestible,
-  std::span<cucascade::memory::memory_space* const> gpu_spaces,
+  std::span<sirius::accel::memory_space* const> gpu_spaces,
   cucascade::io::ioctx& io_ctx,
   duckdb::vector<duckdb::LogicalType> const& pinned_column_types,
   pin_materialization_options options)
@@ -776,8 +771,7 @@ materialized_pin materialize_all_batches(
     pinned_column_types,
     options,
     [&](std::unique_ptr<cudf::table> tbl,
-        cucascade::memory::memory_space* target,
-        ::cuda::stream_ref stream,
+        sirius::accel::memory_space* target,
         std::vector<pinned_column_storage_meta> column_storage,
         std::vector<duckdb::unique_ptr<duckdb::BaseStatistics>> chunk_stats) {
       // Cached GPU batches are stored with a null writer stream, so the data
@@ -794,8 +788,8 @@ materialized_pin materialize_all_batches(
 
 host_pin_result materialize_pin_to_host(
   op::scan::gpu_ingestible& ingestible,
-  std::span<cucascade::memory::memory_space* const> gpu_spaces,
-  const std::unordered_map<int, cucascade::memory::memory_space*>& host_space_by_gpu,
+  std::span<sirius::accel::memory_space* const> gpu_spaces,
+  const std::unordered_map<int, sirius::accel::memory_space*>& host_space_by_gpu,
   scan_manager::host_pin_placement& placement,
   cucascade::io::ioctx& io_ctx,
   duckdb::vector<duckdb::LogicalType> const& pinned_column_types,
@@ -824,8 +818,7 @@ host_pin_result materialize_pin_to_host(
     pinned_column_types,
     options,
     [&](std::unique_ptr<cudf::table> tbl,
-        cucascade::memory::memory_space* src_space,
-        ::cuda::stream_ref stream,
+        sirius::accel::memory_space* src_space,
         std::vector<pinned_column_storage_meta> column_storage,
         std::vector<duckdb::unique_ptr<duckdb::BaseStatistics>> chunk_stats) {
       auto* target_host_space    = host_space_by_gpu.at(src_space->get_device_id());
@@ -842,7 +835,6 @@ host_pin_result materialize_pin_to_host(
           compressed_this_chunk = compress_and_stage_batch(
             *tbl,
             compression,
-            stream,
             "materialize_pin_to_host",
             [&](simpatico::compressed_table&& ct,
                 std::vector<std::uint8_t>&& header,
@@ -856,7 +848,7 @@ host_pin_result materialize_pin_to_host(
               // stage every compressed buffer device->pinned. Sync before `ct`
               // (which owns the device buffers) leaves scope.
               auto* host_mr =
-                target_host_space->get_memory_resource_of<cucascade::memory::Tier::HOST>();
+                target_host_space->get_memory_resource_of<sirius::accel::tier::HOST>();
               if (host_mr == nullptr) {
                 throw std::runtime_error(
                   "target host space has no fixed_size_host_memory_resource");
@@ -871,8 +863,7 @@ host_pin_result materialize_pin_to_host(
                   sirius::copy_device_to_pinned_blocks(b.device_ptr,
                                                        *blob->payload,
                                                        b.offset,
-                                                       static_cast<std::size_t>(b.size_bytes),
-                                                       stream);
+                                                       static_cast<std::size_t>(b.size_bytes));
                 }
               }
               stream.sync();
@@ -896,7 +887,7 @@ host_pin_result materialize_pin_to_host(
       }
 
       if (!compressed_this_chunk) {
-        cucascade::gpu_table_representation gpu_repr(std::move(tbl), *src_space, stream);
+        sirius::accel::device_data_representation gpu_repr(std::move(tbl), *src_space);
         auto host_reservation =
           target_host_space->make_reservation_or_null(gpu_repr.get_size_in_bytes());
         if (host_reservation == nullptr) {
@@ -906,10 +897,10 @@ host_pin_result materialize_pin_to_host(
             gpu_repr.get_size_in_bytes());
         }
         auto host_repr = host_reservation != nullptr
-                           ? registry.convert<cucascade::host_data_representation>(
-                               gpu_repr, *host_reservation, stream)
-                           : registry.convert<cucascade::host_data_representation>(
-                               gpu_repr, target_host_space, stream);
+                           ? registry.convert<sirius::accel::host_data_representation>(
+                               gpu_repr, *host_reservation)
+                           : registry.convert<sirius::accel::host_data_representation>(
+                               gpu_repr, target_host_space);
         stream.sync();
         out.chunks.emplace_back(std::move(host_repr));
       }
@@ -936,7 +927,7 @@ host_pin_result materialize_pin_to_host(
 
 device_pin_result materialize_all_batches_compressed(
   op::scan::gpu_ingestible& ingestible,
-  std::span<cucascade::memory::memory_space* const> gpu_spaces,
+  std::span<sirius::accel::memory_space* const> gpu_spaces,
   cucascade::io::ioctx& io_ctx,
   duckdb::vector<duckdb::LogicalType> const& pinned_column_types,
   compression_pin_config const& compression,
@@ -953,8 +944,7 @@ device_pin_result materialize_all_batches_compressed(
     pinned_column_types,
     options,
     [&](std::unique_ptr<cudf::table> tbl,
-        cucascade::memory::memory_space* src_space,
-        ::cuda::stream_ref stream,
+        sirius::accel::memory_space* src_space,
         std::vector<pinned_column_storage_meta> column_storage,
         std::vector<duckdb::unique_ptr<duckdb::BaseStatistics>> chunk_stats) {
       std::shared_ptr<sirius::compressed_device_representation> compressed_chunk;
@@ -972,7 +962,6 @@ device_pin_result materialize_all_batches_compressed(
           compress_and_stage_batch(
             *tbl,
             compression,
-            stream,
             "materialize_all_batches_compressed",
             [&](simpatico::compressed_table&& ct,
                 std::vector<std::uint8_t>&& header,
@@ -1030,7 +1019,7 @@ device_pin_result materialize_all_batches_compressed(
               testing::before_pin_staging_allocation();
 #endif
               blob->payload =
-                rmm::device_buffer(payload_capacity, stream, src_space->get_default_allocator());
+                rmm::device_buffer(payload_capacity, src_space->get_default_allocator());
               // Zero first: inter-leaf alignment padding and the tail slop are never
               // written by the copies below, and a bitpacked decode reads a few bytes
               // past a leaf's logical end — zeros keep those reads benign.
@@ -1050,7 +1039,7 @@ device_pin_result materialize_all_batches_compressed(
               blob->slab_mr = sirius::slab_memory_resource{
                 static_cast<std::byte*>(blob->payload.data()), &blob->offsets, &blob->slab_cursor};
 
-              auto noop_fetch = [](std::uint64_t, std::size_t, void*, ::cuda::stream_ref) {};
+              auto noop_fetch = [](std::uint64_t, std::size_t, void*) {};
               std::string read_err;
               // Leaf buffers come from the slab (placed as views into the contiguous
               // payload — zero copy). Codec decode scratch comes from the source GPU
@@ -1059,7 +1048,6 @@ device_pin_result materialize_all_batches_compressed(
               blob->table = simpatico::read_compressed_table_from_memory(
                 header,
                 noop_fetch,
-                stream,
                 /*mr (scratch)=*/src_space->get_default_allocator(),
                 &read_err,
                 /*leaf_mr=*/blob->slab_mr);
@@ -1068,7 +1056,7 @@ device_pin_result materialize_all_batches_compressed(
               }
               // The kept offsets live outside the slab, so they are added to the chunk's sizes.
               auto const kept = simpatico::keep_bitpack_word_offsets(
-                blob->table, stream, src_space->get_default_allocator());
+                blob->table, src_space->get_default_allocator());
               std::size_t const kept_bytes =
                 std::accumulate(kept.begin(), kept.end(), std::size_t{0});
               if (column_sizes && kept_bytes > 0) {

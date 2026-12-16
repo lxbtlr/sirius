@@ -16,13 +16,8 @@
 
 #pragma once
 
-#include <compression/compression_converters.hpp>
-#include <cucascade/cudf/builtin_converters.hpp>
-#include <cucascade/cudf/gpu_data_representation.hpp>
-#include <cucascade/cudf/host_data_representation.hpp>
-#include <cucascade/data/representation_converter.hpp>
-#include <data/spill_chunked_converters.hpp>
-#include <log/logging.hpp>
+#include "accel/representation_converter.hpp"
+#include "accel/representations.hpp"
 
 #include <memory>
 #include <mutex>
@@ -41,31 +36,22 @@ namespace sirius {
  */
 class converter_registry {
  public:
-  using registry_type = cucascade::representation_converter_registry;
+  using registry_type = sirius::accel::representation_converter_registry;
 
   /**
-   * @brief Initialize the converter registry with builtin and configured converters.
+   * @brief Initialize the converter registry with the builtin converters.
    *
-   * This should be called once when the extension is loaded.
-   * Calls with the same configuration are no-ops; conflicting configurations throw.
+   * This should be called once when the extension is loaded; later calls are no-ops.
+   *
+   * @return Whether this call installed the registry.
    */
-  // Returns whether this call installed the registry.
-  static bool initialize(std::size_t copy_chunk_bytes = 1ull << 30)
+  static bool initialize()
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (instance_) {
-      if (copy_chunk_bytes_ != copy_chunk_bytes) {
-        throw std::runtime_error(
-          "converter_registry already initialized with a different copy_chunk_bytes value");
-      }
-      return false;
-    }
+    if (instance_) { return false; }
     auto registry = std::make_unique<registry_type>();
-    cucascade::register_builtin_converters(*registry);
-    sirius::register_compression_converters(*registry);
-    sirius::spill::register_chunked_spill_converters(*registry, copy_chunk_bytes);
-    copy_chunk_bytes_ = copy_chunk_bytes;
-    instance_         = std::move(registry);
+    sirius::accel::register_builtin_converters(*registry);
+    instance_ = std::move(registry);
     return true;
   }
 
@@ -95,7 +81,6 @@ class converter_registry {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     instance_.reset();
-    copy_chunk_bytes_ = 0;
   }
 
   /**
@@ -105,13 +90,11 @@ class converter_registry {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     instance_.reset();
-    copy_chunk_bytes_ = 0;
   }
 
  private:
   converter_registry() = default;
   static inline std::unique_ptr<registry_type> instance_;
-  static inline std::size_t copy_chunk_bytes_{0};
   static inline std::mutex mutex_;
 };
 

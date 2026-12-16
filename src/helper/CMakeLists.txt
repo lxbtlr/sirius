@@ -1,6 +1,6 @@
 target_sources(
   sirius_objects
-  PRIVATE  # [upmem-strip] removed sources: cudf_scalar_to_value.cpp numeric_narrowing.cpp
+  PRIVATE
           transaction_utils.cpp type_conversions.cpp)
 
 # DuckDB's database-manager header requires its private fmt namespace. Keep it

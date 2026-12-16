@@ -36,7 +36,7 @@ namespace sirius::exec {
 struct stream_input_binding {
   std::vector<std::string> names;
   duckdb::vector<sirius::logical_type> types;
-  std::shared_ptr<cucascade::shared_data_repository> repository;
+  std::shared_ptr<sirius::accel::data_repository> repository;
   std::set<sender_id_t> expected_senders;
 
   /// Back-pointer into the engine-owned plan; filled during planning for session registration.

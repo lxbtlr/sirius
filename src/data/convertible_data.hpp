@@ -18,25 +18,15 @@
 
 #include "exec/query_lifecycle_registry.hpp"
 
-#include <cuda/stream>
-
 #include <cstddef>
 #include <memory>
 #include <optional>
 #include <vector>
 
-// Forward declarations -- avoid pulling in heavy headers
-namespace cucascade {
-namespace memory {
+namespace sirius::accel {
 class memory_space;
-}  // namespace memory
-}  // namespace cucascade
-
-namespace sirius {
-namespace memory {
-class sirius_memory_reservation_manager;
-}  // namespace memory
-}  // namespace sirius
+class reservation_manager;
+}  // namespace sirius::accel
 
 namespace sirius {
 
@@ -72,7 +62,6 @@ class convertible_data {
    * restores the batch to idle state.
    *
    * @param target_spaces  Candidate memory spaces to convert into (tried in order).
-   * @param stream         CUDA stream for asynchronous memory operations.
    * @param res_mgr        Reservation manager for acquiring memory in the target space.
    * @param blocking       When true, uses to_mutable() (blocks until exclusive lock acquired).
    *                       When false, uses try_to_mutable() (returns nullopt immediately if
@@ -82,9 +71,8 @@ class convertible_data {
    * @throws std::exception on unrecoverable conversion errors (RAII handles state restore).
    */
   virtual std::optional<std::vector<std::size_t>> convert(
-    const std::vector<const cucascade::memory::memory_space*>& target_spaces,
-    ::cuda::stream_ref stream,
-    sirius::memory::sirius_memory_reservation_manager& res_mgr,
+    const std::vector<const sirius::accel::memory_space*>& target_spaces,
+    sirius::accel::reservation_manager& res_mgr,
     bool blocking) = 0;
 
   /**
@@ -99,7 +87,7 @@ class convertible_data {
    * @param space The memory space to query.
    * @return A lower bound on the bytes residing in the space; 0 when none could be seen there.
    */
-  virtual std::size_t bytes_in_space(cucascade::memory::memory_space* space) const = 0;
+  virtual std::size_t bytes_in_space(sirius::accel::memory_space* space) const = 0;
 };
 
 /**
@@ -120,7 +108,7 @@ class convertible_data_provider {
    * @return A convertible_data instance, or nullptr if no matching data found.
    */
   virtual std::unique_ptr<convertible_data> get_next_convertible(
-    cucascade::memory::memory_space* space, bool front_to_back) = 0;
+    sirius::accel::memory_space* space, bool front_to_back) = 0;
 
   /**
    * @brief Get all convertible data units matching the given memory space.
@@ -132,7 +120,7 @@ class convertible_data_provider {
    * @return A vector of convertible_data instances (may be empty).
    */
   virtual std::vector<std::unique_ptr<convertible_data>> get_all_convertible(
-    cucascade::memory::memory_space* space, bool front_to_back, bool ignore_subscribed = true) = 0;
+    sirius::accel::memory_space* space, bool front_to_back, bool ignore_subscribed = true) = 0;
 };
 
 }  // namespace sirius

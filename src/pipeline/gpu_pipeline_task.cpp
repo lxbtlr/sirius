@@ -36,10 +36,10 @@
 #include <thrust/system/system_error.h>
 
 #include <absl/cleanup/cleanup.h>
-#include <cucascade/cudf/gpu_data_representation.hpp>
-#include <cucascade/data/data_repository.hpp>
+#include "accel/representations.hpp"
+#include "accel/data_repository.hpp"
 #include <cucascade/memory/error.hpp>
-#include <cucascade/memory/memory_space.hpp>
+#include "accel/memory_space.hpp"
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 #include <data/data_batch_utils.hpp>
 
@@ -84,7 +84,7 @@ void validate_operator_output_types(const op::operator_data* data,
     if (!batch) { continue; }
     // A scan feeding a Meld unit hands it batches still compressed, which have no table to check.
     auto ro = batch->to_read_only();
-    if (dynamic_cast<cucascade::gpu_table_representation const*>(ro.get_data()) == nullptr) {
+    if (dynamic_cast<sirius::accel::device_data_representation const*>(ro.get_data()) == nullptr) {
       continue;
     }
     cudf::table_view tbl = get_cudf_table_view(ro);
@@ -150,7 +150,7 @@ void log_operator_data(const op::sirius_physical_operator& op,
     for (auto const& batch : batches) {
       auto const* data = batch.get_data();
       if (!data) { continue; }
-      if (auto const* table = dynamic_cast<cucascade::gpu_table_representation const*>(data)) {
+      if (auto const* table = dynamic_cast<sirius::accel::device_data_representation const*>(data)) {
         batch_rows += std::to_string(table->get_table_view().num_rows()) + "  ";
       } else {
         batch_rows += "compressed  ";
@@ -203,8 +203,7 @@ void log_operator_data(const op::sirius_physical_operator& op,
 std::unique_ptr<op::operator_data> materialize_deferred_input(
   op::sirius_physical_operator const& op,
   op::operator_data const& input_data,
-  ::cuda::stream_ref stream,
-  cucascade::memory::memory_space const* host_staging_space)
+  sirius::accel::memory_space const* host_staging_space)
 {
   auto const& directive = op.port_directive();
   if (directive.empty()) { return nullptr; }
@@ -217,7 +216,7 @@ std::unique_ptr<op::operator_data> materialize_deferred_input(
   views.reserve(batches.size());
   std::size_t matching = 0;
   for (auto const& batch : batches) {
-    views.push_back(batch.get_data()->cast<cucascade::gpu_table_representation>().get_table_view());
+    views.push_back(batch.get_data()->cast<sirius::accel::device_data_representation>().get_table_view());
     late_mat::check_port_batch_is_not_orphaned(directive, views.back(), op.get_operator_id());
     matching += late_mat::port_directive_matches(directive, views.back()) ? 1 : 0;
   }
@@ -240,7 +239,7 @@ std::unique_ptr<op::operator_data> materialize_deferred_input(
                              std::to_string(op.get_operator_id()) +
                              " received an input whose leases do not match its batches");
   }
-  std::vector<std::shared_ptr<cucascade::data_batch>> output;
+  std::vector<std::shared_ptr<sirius::accel::data_batch>> output;
   output.reserve(originals.size());
   std::size_t next = 0;
   for (auto const& original : originals) {
@@ -251,15 +250,15 @@ std::unique_ptr<op::operator_data> materialize_deferred_input(
     auto const i  = next++;
     auto* space   = batches[i].get_memory_space();
     auto restored = late_mat::materialize_at_port(
-      directive, views[i], stream, space->get_default_allocator(), {space, host_staging_space});
+      directive, views[i], space->get_default_allocator(), {space, host_staging_space});
     output.push_back(
-      sirius::make_data_batch(std::move(restored), *space, stream, op.batch_telemetry()));
+      sirius::make_data_batch(std::move(restored), *space, op.batch_telemetry()));
   }
   return input->with_batches_preserving_rows(std::move(output));
 }
 
 /// Quiesce work already submitted to a task stream without replacing the exception being handled.
-void synchronize_after_exception(::cuda::stream_ref stream, const sirius_pipeline* pipeline)
+void synchronize_after_exception(const sirius_pipeline* pipeline)
 {
   auto const status = cudaStreamSynchronize(stream.get());
   check_cuda_health(status);
@@ -276,13 +275,12 @@ void synchronize_after_exception(::cuda::stream_ref stream, const sirius_pipelin
 std::unique_ptr<op::operator_data> run_one_operator(
   op::sirius_physical_operator& op,
   op::operator_data& operator_input_data,
-  ::cuda::stream_ref stream,
   const sirius_pipeline* pipeline,
   uint64_t task_id,
   op::delivery_metadata delivery,
   size_t num_operators,
   cucascade::memory::reservation_aware_resource_adaptor* allocator,
-  cucascade::memory::memory_space const* host_staging_space)
+  sirius::accel::memory_space const* host_staging_space)
 {
   log_operator_data(op, operator_input_data, pipeline, task_id, "executing on");
 
@@ -295,16 +293,16 @@ std::unique_ptr<op::operator_data> run_one_operator(
   std::unique_ptr<op::operator_data> materialized;
   std::unique_ptr<op::operator_data> operator_output_data;
   try {
-    materialized = materialize_deferred_input(op, operator_input_data, stream, host_staging_space);
+    materialized = materialize_deferred_input(op, operator_input_data, host_staging_space);
     auto& effective_input = materialized ? *materialized : operator_input_data;
     // Stamp after materialization: a replacement payload need not copy metadata
     // from its source. Never trust metadata inherited from an upstream task.
     effective_input.set_delivery(delivery);
-    operator_output_data = op.execute(effective_input, stream);
+    operator_output_data = op.execute(effective_input);
   } catch (const std::exception& ex) {
     // Both the original input and any restored deferred input are still alive here. Quiesce the
     // stream before rethrowing lets their owners unwind only after their last GPU reader finishes.
-    synchronize_after_exception(stream, pipeline);
+    synchronize_after_exception(pipeline);
     auto sticky_err = cudaGetLastError();
     check_cuda_health(sticky_err);
     if (sticky_err != cudaSuccess) {
@@ -338,7 +336,7 @@ std::unique_ptr<op::operator_data> run_one_operator(
     }
     throw;
   } catch (...) {
-    synchronize_after_exception(stream, pipeline);
+    synchronize_after_exception(pipeline);
     auto sticky_err = cudaGetLastError();
     check_cuda_health(sticky_err);
     if (sticky_err != cudaSuccess) {
@@ -377,7 +375,7 @@ std::unique_ptr<op::operator_data> run_one_operator(
   auto end      = std::chrono::high_resolution_clock::now();
   auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
 
-  auto peak_bytes        = allocator ? allocator->get_peak_allocated_bytes(stream) : 0;
+  auto peak_bytes        = allocator ? allocator->get_peak_allocated_bytes() : 0;
   std::string extra_info = std::format(
     "execution time: {:.2f} ms, "
     "peak allocated: {} bytes ({:.2f} MB)",
@@ -393,10 +391,10 @@ std::unique_ptr<op::operator_data> run_one_operator(
 }  // namespace
 
 std::size_t gpu_pipeline_task_local_state::get_estimated_bytes_to_materialize_input(
-  const cucascade::memory::memory_space* target_space) const
+  const sirius::accel::memory_space* target_space) const
 {
   // Peak device memory while making one representation GPU-resident.
-  auto peak_materialization_bytes = [](const cucascade::idata_representation* data) {
+  auto peak_materialization_bytes = [](const sirius::accel::idata_representation* data) {
     return sirius::peak_materialization_bytes(data);
   };
 
@@ -411,7 +409,7 @@ std::size_t gpu_pipeline_task_local_state::get_estimated_bytes_to_materialize_in
     if (!data) return 0;
     const bool cross_space = target_space && ro.get_memory_space() &&
                              ro.get_memory_space()->get_id() != target_space->get_id();
-    if (ro.get_current_tier() == cucascade::memory::Tier::GPU && !cross_space) return 0;
+    if (ro.get_current_tier() == sirius::accel::tier::DEVICE && !cross_space) return 0;
     return peak_materialization_bytes(data);
   }
 
@@ -420,7 +418,7 @@ std::size_t gpu_pipeline_task_local_state::get_estimated_bytes_to_materialize_in
   if (pipelineable_input) {
     for (const auto& ro : pipelineable_input->get_read_only_batches()) {
       if (!ro.get_data()) { continue; }
-      const bool non_gpu     = ro.get_current_tier() != cucascade::memory::Tier::GPU;
+      const bool non_gpu     = ro.get_current_tier() != sirius::accel::tier::DEVICE;
       const bool cross_space = target_space != nullptr && ro.get_memory_space() != nullptr &&
                                ro.get_memory_space()->get_id() != target_space->get_id();
       if (non_gpu || cross_space) {
@@ -433,7 +431,7 @@ std::size_t gpu_pipeline_task_local_state::get_estimated_bytes_to_materialize_in
 
 gpu_pipeline_task::gpu_pipeline_task(
   uint64_t task_id,
-  std::vector<cucascade::shared_data_repository*> data_repos,
+  std::vector<sirius::accel::data_repository*> data_repos,
   std::unique_ptr<sirius_pipeline_task_local_state> local_state,
   std::shared_ptr<sirius_pipeline_task_global_state> global_state)
   : sirius_pipeline_itask(task_id, std::move(local_state), std::move(global_state)),
@@ -507,7 +505,7 @@ const sirius_pipeline* gpu_pipeline_task::get_pipeline() const
   return _global_state->cast<gpu_pipeline_task_global_state>().get_pipeline();
 }
 
-std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::stream_ref stream)
+std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task()
 {
   auto pipeline     = _global_state->cast<gpu_pipeline_task_global_state>().get_pipeline();
   auto& local_state = _local_state->cast<gpu_pipeline_task_local_state>();
@@ -553,7 +551,7 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
            op.get_operator_id()),  // TODO(dhruv9vats): look into possible overflow
          .input_bytes          = operator_input_output_data->get_estimated_size_in_bytes(),
          .input_batch_ids      = batch_ids,
-         .peak_allocated_bytes = _allocator ? _allocator->get_peak_allocated_bytes(stream) : 0,
+         .peak_allocated_bytes = _allocator ? _allocator->get_peak_allocated_bytes() : 0,
          .executor_thread      = {.target = executor_thread_resource_id, .data = {}},
          .reservation          = {
                     .target = quent::memory_space::MemorySpaceId{_reservation_memory_resource_id},
@@ -583,7 +581,6 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
       operator_input_output_data = run_one_operator(
         op,
         *operator_input_output_data,
-        stream,
         pipeline,
         get_task_id(),
         delivery,
@@ -591,7 +588,7 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
         _allocator,
         _global_state->cast<gpu_pipeline_task_global_state>().get_host_staging_space());
     } catch (const rmm::out_of_memory& oom) {
-      auto peak_bytes = _allocator ? _allocator->get_peak_allocated_bytes(stream) : 0;
+      auto peak_bytes = _allocator ? _allocator->get_peak_allocated_bytes() : 0;
       // Subtract the peak allocated bytes to the input data to get the peak allocated bytes for the
       // operators, clamping to zero to avoid unsigned underflow.
       auto const bytes_to_materialize_input =
@@ -612,7 +609,7 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
       }
       size_t reservation_bytes =
         _local_state->cast<gpu_pipeline_task_local_state>().get_reservation_bytes();
-      auto const live_allocated_bytes = _allocator ? _allocator->get_allocated_bytes(stream) : 0;
+      auto const live_allocated_bytes = _allocator ? _allocator->get_allocated_bytes() : 0;
       local_state.update_retry_reservation_floor_after_oom(
         reservation_bytes, live_allocated_bytes, retry_requested_bytes);
       SIRIUS_LOG_WARN(
@@ -682,7 +679,7 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
 }
 
 std::unique_ptr<op::operator_data> gpu_pipeline_task::materialize_sink_input(
-  op::operator_data& output_data, ::cuda::stream_ref stream)
+  op::operator_data& output_data)
 {
   auto pipeline       = _global_state->cast<gpu_pipeline_task_global_state>().get_pipeline();
   auto sink_operators = pipeline->get_sink();
@@ -692,21 +689,19 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::materialize_sink_input(
   return materialize_deferred_input(
     *sink_operators,
     output_data,
-    stream,
     _global_state->cast<gpu_pipeline_task_global_state>().get_host_staging_space());
 }
 
-void gpu_pipeline_task::publish_output(op::operator_data& output_data, ::cuda::stream_ref stream)
+void gpu_pipeline_task::publish_output(op::operator_data& output_data)
 {
   // Interface entry point: restore and publish as one step. gpu_pipeline_task::execute takes the
   // two-step overload instead, so it can bound the OOM-reschedule window to the restoration.
-  auto materialized = materialize_sink_input(output_data, stream);
-  publish_output(output_data, materialized.get(), stream);
+  auto materialized = materialize_sink_input(output_data);
+  publish_output(output_data, materialized.get());
 }
 
 void gpu_pipeline_task::publish_output(op::operator_data& output_data,
-                                       op::operator_data* materialized,
-                                       ::cuda::stream_ref stream)
+                                       op::operator_data* materialized)
 {
   auto pipeline       = _global_state->cast<gpu_pipeline_task_global_state>().get_pipeline();
   auto sink_operators = pipeline->get_sink();
@@ -721,7 +716,7 @@ void gpu_pipeline_task::publish_output(op::operator_data& output_data,
     const bool observe_publication =
       completion && completion->injections && completion->injections->hold_footer_index &&
       (materialized ? *materialized : output_data).get_estimated_size_in_bytes() > 0;
-    sink_operators.get()->sink(materialized ? *materialized : output_data, stream);
+    sink_operators.get()->sink(materialized ? *materialized : output_data);
     if (observe_publication) completion->record_publication_for_testing();
     auto const sink_end = std::chrono::high_resolution_clock::now();
     auto const sink_duration =
@@ -736,7 +731,7 @@ void gpu_pipeline_task::publish_output(op::operator_data& output_data,
   }
 }
 
-void gpu_pipeline_task::execute(::cuda::stream_ref stream)
+void gpu_pipeline_task::execute()
 {
   auto& local_state = _local_state->cast<gpu_pipeline_task_local_state>();
   auto pipeline     = _global_state->cast<gpu_pipeline_task_global_state>().get_pipeline();
@@ -767,11 +762,10 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
   auto reservation_bytes = reservation->size();
   const auto* requested_memory_space =
     reservation != nullptr ? &reservation->get_memory_space() : nullptr;
-  auto* allocator = reservation->get_memory_resource_of<cucascade::memory::Tier::GPU>();
-  allocator->attach_reservation_to_tracker(
-    stream, std::move(reservation), nullptr, std::make_unique<memory::defragmenter_oom_policy>());
+  auto* allocator = reservation->get_memory_resource_of<sirius::accel::tier::DEVICE>();
+  allocator->attach_reservation_to_tracker(std::move(reservation), nullptr, std::make_unique<memory::defragmenter_oom_policy>());
   absl::Cleanup source_closer = [allocator, stream]() {
-    allocator->reset_stream_reservation(stream);
+    allocator->reset_stream_reservation();
   };
 
   if (!local_state._input_data) {
@@ -803,7 +797,7 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
            .data   = {.bytes = _reservation_bytes},
      }});
   try {
-    local_state._input_data->prepare_for_processing(requested_memory_space, stream);
+    local_state._input_data->prepare_for_processing(requested_memory_space);
     // synchronizing here to ensure the timing collected by Quent and logging for preparing the task
     // is accurate.
     stream.sync();
@@ -820,13 +814,13 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
       local_state._start_operator_index,
       std::string("HOST staging exhausted while preparing batches for processing: ") + oom.what());
   } catch (const rmm::out_of_memory& oom) {
-    auto peak_bytes = allocator->get_peak_allocated_bytes(stream);
+    auto peak_bytes = allocator->get_peak_allocated_bytes();
     std::optional<std::size_t> retry_requested_bytes;
     if (auto const* cc_oom =
           dynamic_cast<const cucascade::memory::cucascade_out_of_memory*>(&oom)) {
       retry_requested_bytes = cc_oom->requested_bytes;
     }
-    auto const live_allocated_bytes = allocator->get_allocated_bytes(stream);
+    auto const live_allocated_bytes = allocator->get_allocated_bytes();
     local_state.update_retry_reservation_floor_after_oom(
       reservation_bytes, live_allocated_bytes, retry_requested_bytes);
     const auto& res_info      = local_state.get_reservation_size_info();
@@ -870,7 +864,7 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
   // 3. Execute cudf operators on the pipeline
   _allocator       = allocator;
   auto input_basis = local_state.get_reservation_size_info()->input_basis;
-  std::unique_ptr<op::operator_data> output_data = compute_task(stream);
+  std::unique_ptr<op::operator_data> output_data = compute_task();
   std::unique_ptr<op::operator_data> materialized;
 
   try {
@@ -886,9 +880,9 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
       // some of them, and replaying the whole sink input would emit those rows twice. The
       // reschedule window therefore closes before sink() is entered; an OOM there propagates.
       try {
-        materialized = materialize_sink_input(*output_data, stream);
+        materialized = materialize_sink_input(*output_data);
       } catch (const rmm::out_of_memory& oom) {
-        auto peak_bytes = _allocator ? _allocator->get_peak_allocated_bytes(stream) : 0;
+        auto peak_bytes = _allocator ? _allocator->get_peak_allocated_bytes() : 0;
         auto const bytes_to_materialize_input =
           local_state.get_reservation_size_info()->bytes_to_materialize_input;
         peak_bytes =
@@ -919,7 +913,7 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
         throw oom_reschedule_exception(
           std::move(output_data), operators.size(), "OOM restoring a deferral at the sink");
       }
-      publish_output(*output_data, materialized.get(), stream);
+      publish_output(*output_data, materialized.get());
     }
 
     // Record memory metrics for future reservation estimates. Measured after publish_output, not
@@ -927,7 +921,7 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
     // here also captures whatever the sink's own deferral restoration allocated -- otherwise a
     // reservation sized from this history would systematically undercount a sink port's true peak.
     if (output_data) {
-      auto peak_bytes = _allocator ? _allocator->get_peak_allocated_bytes(stream) : 0;
+      auto peak_bytes = _allocator ? _allocator->get_peak_allocated_bytes() : 0;
       // Subtract the peak allocated bytes to the input data to get the peak allocated bytes for the
       // operators. Clamp at zero to avoid size_t underflow when estimates exceed the observed peak.
       if (peak_bytes > local_state.get_reservation_size_info()->bytes_to_materialize_input) {
@@ -972,7 +966,7 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
   } catch (...) {
     // output_data and materialized were declared outside this try, so they remain alive until
     // every sink/finalization enqueue on the task stream has quiesced.
-    synchronize_after_exception(stream, pipeline);
+    synchronize_after_exception(pipeline);
     throw;
   }
 
@@ -995,7 +989,7 @@ std::size_t gpu_pipeline_task::get_input_size() const
 }
 
 pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_size_info(
-  const cucascade::memory::memory_space* target_space) const
+  const sirius::accel::memory_space* target_space) const
 {
   auto& ls                         = _local_state->cast<gpu_pipeline_task_local_state>();
   auto& gs                         = _global_state->cast<gpu_pipeline_task_global_state>();

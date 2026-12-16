@@ -18,7 +18,7 @@
 
 #include "compression/spill_compression.hpp"
 #include "config.hpp"
-#include "cucascade/memory/memory_reservation_manager.hpp"
+#include "accel/reservation_manager.hpp"
 #include "data/sirius_converter_registry.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/main/attached_database.hpp"
@@ -40,7 +40,6 @@
 #include "log/spdlog_owning_sink.hpp"
 #include "memory/numa_small_pinned_mr.hpp"
 #include "memory/resource_ref_utils.hpp"
-#include "memory/sirius_memory_reservation_manager.hpp"
 #include "memory/topology_index.hpp"
 #include "planner/distributed_plan.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
@@ -64,8 +63,8 @@
 
 #include <cucascade/cudf/disk_io_context.hpp>
 #include <cucascade/io/io_context.hpp>
-#include <cucascade/memory/common.hpp>
-#include <cucascade/memory/fixed_size_host_memory_resource.hpp>
+#include "accel/tier.hpp"
+#include "accel/host_block_pool.hpp"
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 #include <cucascade/memory/small_pinned_host_memory_resource.hpp>
 #include <duckdb/common/allocator.hpp>
@@ -290,9 +289,9 @@ void SiriusContext::log_pool_stats(std::string_view tag) const
 
   // Host pinned pool (fixed_size_host_memory_resource).
   for (auto const* space :
-       memory_manager_->get_memory_spaces_for_tier(cucascade::memory::Tier::HOST)) {
+       memory_manager_->get_memory_spaces_for_tier(sirius::accel::tier::HOST)) {
     auto* fs_mr =
-      space->get_memory_resource_as<cucascade::memory::fixed_size_host_memory_resource>();
+      space->get_memory_resource_as<sirius::accel::host_block_pool>();
     if (fs_mr) {
       SIRIUS_LOG_INFO("[host_pool] HOST:{} {} allocated={} bytes peak={} bytes free_blocks={}",
                       space->get_id().device_id,
@@ -305,7 +304,7 @@ void SiriusContext::log_pool_stats(std::string_view tag) const
 
   // GPU device memory pools (reservation_aware_resource_adaptor), one line per GPU.
   for (auto const* space :
-       memory_manager_->get_memory_spaces_for_tier(cucascade::memory::Tier::GPU)) {
+       memory_manager_->get_memory_spaces_for_tier(sirius::accel::tier::DEVICE)) {
     auto* ra_mr =
       space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>();
     if (!ra_mr) { continue; }
@@ -1115,7 +1114,7 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
   }
 
   // Keep rollback inside the startup affinity scope as well.
-  std::optional<cucascade::exec::thread_util::scoped_thread_affinity> startup_affinity;
+  std::optional<sirius::exec::thread_util::scoped_thread_affinity> startup_affinity;
   // Roll back even when initialize() is called on an existing engine object.
   struct initialization_guard {
     SiriusContext* self;
@@ -1147,7 +1146,7 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
   admission_.configure(config_.max_concurrent_queries());
   if (config_.max_concurrent_queries() > 1) {
     for (auto const& space : config_.get_memory_space_configs()) {
-      if (auto gpu = std::get_if<cucascade::memory::gpu_memory_space_config>(&space);
+      if (auto gpu = std::get_if<sirius::accel::device_memory_space_config>(&space);
           gpu && gpu->per_stream_reservation)
         throw std::invalid_argument(
           "Concurrent Sirius queries require per_stream_reservation: false (the default); "
@@ -1179,11 +1178,11 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
     std::vector<std::size_t> pool_bytes;
     bool spills_through_cufile = false;
     for (auto const& space : config_.get_memory_space_configs()) {
-      if (auto const* gpu = std::get_if<cucascade::memory::gpu_memory_space_config>(&space)) {
+      if (auto const* gpu = std::get_if<sirius::accel::device_memory_space_config>(&space)) {
         gpu_ids.push_back(gpu->device_id);
         pool_bytes.push_back(gpu->memory_capacity);
       }
-      auto const* disk = std::get_if<cucascade::memory::disk_memory_space_config>(&space);
+      auto const* disk = std::get_if<sirius::accel::disk_memory_space_config>(&space);
       if (disk == nullptr || disk->io_context != nullptr || !disk->allow_gds ||
           spills_through_cufile) {
         continue;
@@ -1202,7 +1201,7 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
       config_.get_scan_manager_config(), gpu_ids, spills_through_cufile, pool_bytes);
   }
 
-  memory_manager_ = std::make_unique<sirius::memory::sirius_memory_reservation_manager>(
+  memory_manager_ = std::make_unique<sirius::accel::reservation_manager>(
     config_.get_memory_space_configs());
 
   // Session cache for pinned GPU-resident cuVS ANN indexes. Takes the memory
@@ -1215,7 +1214,7 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
     std::move(quent_context), config_.get_telemetry_config(), memory_manager_.get());
 
   {
-    auto disk_spaces = memory_manager_->get_memory_spaces_for_tier(cucascade::memory::Tier::DISK);
+    auto disk_spaces = memory_manager_->get_memory_spaces_for_tier(sirius::accel::tier::DISK);
     if (disk_spaces.empty()) {
       SIRIUS_LOG_WARN(
         "SiriusContext: disk memory space is not configured; spilling GPU or HOST data to disk is "
@@ -1228,7 +1227,7 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
   // than throw — non-NUMA CI hosts legitimately report num_numa_nodes == 0.
   {
     auto const mgpu05_host_spaces =
-      memory_manager_->get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+      memory_manager_->get_memory_spaces_for_tier(sirius::accel::tier::HOST);
     SIRIUS_LOG_INFO("SiriusContext: {} host memory space(s) created for {} NUMA node(s)",
                     mgpu05_host_spaces.size(),
                     topo.num_numa_nodes);
@@ -1271,14 +1270,14 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
   // (e.g. column_device_view metadata arrays in cudf::concatenate).  This eliminates
   // the pageable H2D transfers that cuDF issues by default.
   {
-    auto host_spaces = memory_manager_->get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+    auto host_spaces = memory_manager_->get_memory_spaces_for_tier(sirius::accel::tier::HOST);
     if (!host_spaces.empty()) {
       std::unordered_map<int, std::unique_ptr<cucascade::memory::small_pinned_host_memory_resource>>
         per_node_pools;
       int fallback_node = -1;
       for (auto* host_space : host_spaces) {
         auto* fsmr =
-          host_space->get_memory_resource_as<cucascade::memory::fixed_size_host_memory_resource>();
+          host_space->get_memory_resource_as<sirius::accel::host_block_pool>();
         if (fsmr == nullptr) { continue; }
         // Key each pool by the host space's NUMA node verbatim (-1 is the
         // "unknown" sentinel), matching topology_index::numa_node_of() so the
@@ -1325,14 +1324,14 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
   // downgrade_executor_config with preferred_numa_node populated from
   // hw_topology().gpus[device_id].numa_node, so processing_loop orders the NUMA-local host
   // memory_space first in its target list.
-  auto create_executors_for_tier = [&](cucascade::memory::Tier tier) {
+  auto create_executors_for_tier = [&](sirius::accel::tier tier) {
     auto spaces          = memory_manager_->get_memory_spaces_for_tier(tier);
     auto const& base_cfg = config_.get_downgrade_executor_config();
     for (auto* space : spaces) {
       // Copy the base downgrade_executor_config so we can attach a per-GPU NUMA preference
       // without mutating the shared config owned by sirius_config.
       sirius::exec::downgrade_executor_config dg_cfg = base_cfg;
-      if (tier == cucascade::memory::Tier::GPU) {
+      if (tier == sirius::accel::tier::DEVICE) {
         // NUMA-local host space to prefer for GPU->HOST downgrade. -1 ("unknown",
         // e.g. single-NUMA hosts) selects the host space with device_id -1.
         dg_cfg.preferred_numa_node = topology_index_->numa_node_of(space->get_device_id());
@@ -1342,15 +1341,15 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
         dg_cfg,
         data_repository_registry_,
         space->get_id(),
-        const_cast<cucascade::memory::memory_space*>(space),
+        const_cast<sirius::accel::memory_space*>(space),
         *memory_manager_);
       // NOTE: do not call executor->start() here -- deferred until after
       // task_scheduler_ and task_creator_ are constructed.
       downgrade_executors_.push_back(std::move(executor));
     }
   };
-  create_executors_for_tier(cucascade::memory::Tier::GPU);
-  create_executors_for_tier(cucascade::memory::Tier::HOST);
+  create_executors_for_tier(sirius::accel::tier::DEVICE);
+  create_executors_for_tier(sirius::accel::tier::HOST);
 
   task_scheduler_ =
     std::make_unique<sirius::pipeline::task_scheduler>(query_lifecycle_,
@@ -1460,7 +1459,7 @@ void SiriusContext::release_resources() noexcept
   telemetry_context_.reset();
 
   if (memory_manager_) {
-    auto gpu_spaces = memory_manager_->get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+    auto gpu_spaces = memory_manager_->get_memory_spaces_for_tier(sirius::accel::tier::DEVICE);
     for (auto const* space : gpu_spaces) {
       cleanup([&] {
         rmm::cuda_set_device_raii device_guard{rmm::cuda_device_id{space->get_device_id()}};
@@ -1683,15 +1682,15 @@ std::shared_ptr<sirius::exchange::exchange_service> SiriusContext::get_exchange_
       auto& memory = get_memory_manager();
       // The exchange's rings and fabric are on the first GPU only, and a worker that runs tasks
       // on several GPUs has not been validated.
-      if (auto const gpus = memory.get_memory_spaces_for_tier(cucascade::memory::Tier::GPU).size();
+      if (auto const gpus = memory.get_memory_spaces_for_tier(sirius::accel::tier::DEVICE).size();
           gpus != 1) {
         throw sirius::invalid_input_exception(
           "a distributed worker runs on one GPU, but this process has {}: start one worker per GPU "
           "(CUDA_VISIBLE_DEVICES)",
           gpus);
       }
-      auto* gpu  = memory.get_memory_space(cucascade::memory::Tier::GPU, 0);
-      auto* host = memory.get_memory_space(cucascade::memory::Tier::HOST, 0);
+      auto* gpu  = memory.get_memory_space(sirius::accel::tier::DEVICE, 0);
+      auto* host = memory.get_memory_space(sirius::accel::tier::HOST, 0);
       sirius::exchange::nixl_exchange_options opts;
       opts.staging              = params.exchange_host_staging;
       opts.mnnvl                = params.exchange_mnnvl;
@@ -1710,7 +1709,7 @@ std::shared_ptr<sirius::exchange::exchange_service> SiriusContext::get_exchange_
       // made here inherit its CPU set. The transport's engine thread and NIXL's listener
       // busy-poll: pinned there, they starve the DuckDB workers pinned to that CPU, and a query
       // waits forever on a task one of those workers holds.
-      cucascade::exec::thread_util::scoped_thread_affinity startup_affinity(
+      sirius::exec::thread_util::scoped_thread_affinity startup_affinity(
         config_.get_worker_startup_cpus());
       auto exchange = sirius::exchange::make_nixl_exchange(
         params.exchange_worker, params.exchange_peers, *gpu, host, opts);
@@ -1719,13 +1718,13 @@ std::shared_ptr<sirius::exchange::exchange_service> SiriusContext::get_exchange_
     });
 }
 
-sirius::memory::sirius_memory_reservation_manager& SiriusContext::get_memory_manager()
+sirius::accel::reservation_manager& SiriusContext::get_memory_manager()
 {
   throw_if_not_initialized();
   return *memory_manager_;
 }
 
-const sirius::memory::sirius_memory_reservation_manager& SiriusContext::get_memory_manager() const
+const sirius::accel::reservation_manager& SiriusContext::get_memory_manager() const
 {
   throw_if_not_initialized();
   return *memory_manager_;
@@ -1757,7 +1756,7 @@ const sirius::pipeline::task_scheduler& SiriusContext::get_task_scheduler() cons
 }
 
 sirius::parallel::downgrade_executor& SiriusContext::get_downgrade_executor(
-  cucascade::memory::memory_space_id space_id)
+  sirius::accel::memory_space_id space_id)
 {
   throw_if_not_initialized();
   for (auto& executor : downgrade_executors_) {
@@ -1767,7 +1766,7 @@ sirius::parallel::downgrade_executor& SiriusContext::get_downgrade_executor(
 }
 
 const sirius::parallel::downgrade_executor& SiriusContext::get_downgrade_executor(
-  cucascade::memory::memory_space_id space_id) const
+  sirius::accel::memory_space_id space_id) const
 {
   throw_if_not_initialized();
   for (auto& executor : downgrade_executors_) {
@@ -1812,7 +1811,7 @@ void SiriusContext::rebind_fs_cache_on_host_executors()
   auto* io_ctx = scan_manager_ ? scan_manager_->io_ctx() : nullptr;
   auto* cache  = io_ctx ? io_ctx->cache() : nullptr;
   for (auto& executor : downgrade_executors_) {
-    if (executor->get_space_id().tier == cucascade::memory::Tier::HOST) {
+    if (executor->get_space_id().tier == sirius::accel::tier::HOST) {
       executor->set_fs_cache(cache);
     }
   }
@@ -1827,7 +1826,7 @@ void SiriusContext::reset_caches()
   std::exception_ptr reset_error;
   try {
     for (auto& executor : downgrade_executors_) {
-      if (executor->get_space_id().tier == cucascade::memory::Tier::HOST) {
+      if (executor->get_space_id().tier == sirius::accel::tier::HOST) {
         // Pause first: both processing and monitoring may still be reading the old cache.
         executor->pause();
         paused.push_back(executor.get());

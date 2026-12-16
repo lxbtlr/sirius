@@ -27,7 +27,7 @@
 #include "exec/queue_priority.hpp"
 #include "memory/numa_affinity.hpp"
 #include "memory/resident_gpu_placement.hpp"
-#include "memory/sirius_memory_reservation_manager.hpp"
+#include "accel/reservation_manager.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "pipeline/completion_handler.hpp"
@@ -35,8 +35,8 @@
 #include "query_id.hpp"
 
 #include <blockingconcurrentqueue.h>
-#include <cucascade/data/data_batch.hpp>
-#include <cucascade/data/data_repository.hpp>
+#include "accel/data_batch.hpp"
+#include "accel/data_repository.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -132,7 +132,7 @@ class task_creator {
    */
   task_creator(sirius::exec::query_lifecycle_registry& lifecycle,
                task_creator_config config,
-               sirius::memory::sirius_memory_reservation_manager& mem_res_mgr,
+               sirius::accel::reservation_manager& mem_res_mgr,
                std::shared_ptr<const sirius::memory::topology_index> topology_index = nullptr);
 
   /**
@@ -356,7 +356,7 @@ class task_creator {
     std::make_shared<sirius::event::query_event_publisher>()};
   /// Non-owning; the runtime or test fixture must outlive this creator.
   sirius::exec::query_lifecycle_registry& _query_lifecycle;
-  sirius::memory::sirius_memory_reservation_manager& _mem_res_mgr;
+  sirius::accel::reservation_manager& _mem_res_mgr;
   std::atomic<uint64_t> _task_id{0};
 
   /**

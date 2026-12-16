@@ -21,7 +21,7 @@
 
 #include <cuda_runtime.h>
 
-#include <cucascade/data/data_batch.hpp>
+#include "accel/data_batch.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -45,7 +45,7 @@ bool host_column_nulls::is_null(int row) const
 // copy_null_mask_to_host
 // ---------------------------------------------------------------------------
 
-host_column_nulls copy_null_mask_to_host(cudf::column_view const& col, ::cuda::stream_ref stream)
+host_column_nulls copy_null_mask_to_host(cudf::column_view const& col)
 {
   host_column_nulls result;
   result.has_nulls = col.has_nulls();
@@ -69,7 +69,7 @@ host_column_nulls copy_null_mask_to_host(cudf::column_view const& col, ::cuda::s
 
 namespace {
 
-bool is_gpu_tier(cucascade::data_batch& batch, const char* func_name)
+bool is_gpu_tier(sirius::accel::data_batch& batch, const char* func_name)
 {
   auto ro    = batch.to_read_only();
   auto* data = ro.get_data();
@@ -77,7 +77,7 @@ bool is_gpu_tier(cucascade::data_batch& batch, const char* func_name)
     SIRIUS_LOG_WARN("[SIRIUS_DIAG] {}: batch has no data", func_name);
     return false;
   }
-  if (data->get_current_tier() != cucascade::memory::Tier::GPU) {
+  if (data->get_current_tier() != sirius::accel::tier::DEVICE) {
     SIRIUS_LOG_WARN("[SIRIUS_DIAG] {}: batch not in GPU tier (tier={}), skipping",
                     func_name,
                     static_cast<int>(data->get_current_tier()));
@@ -121,49 +121,49 @@ cudf::data_type sum_output_type(cudf::type_id id)
 }
 
 // Extract a cudf scalar value as a formatted string, dispatching on the data type.
-std::string scalar_to_string(cudf::scalar const& s, cudf::data_type dt, ::cuda::stream_ref stream)
+std::string scalar_to_string(cudf::scalar const& s, cudf::data_type dt)
 {
-  if (!s.is_valid(stream)) { return "NULL"; }  // D-10
+  if (!s.is_valid()) { return "NULL"; }  // D-10
 
   switch (dt.id()) {
     case cudf::type_id::INT8: {
-      auto val = static_cast<cudf::numeric_scalar<int8_t> const&>(s).value(stream);
+      auto val = static_cast<cudf::numeric_scalar<int8_t> const&>(s).value();
       return std::format("{}", static_cast<int>(val));
     }
     case cudf::type_id::INT16: {
-      auto val = static_cast<cudf::numeric_scalar<int16_t> const&>(s).value(stream);
+      auto val = static_cast<cudf::numeric_scalar<int16_t> const&>(s).value();
       return std::format("{}", val);
     }
     case cudf::type_id::INT32: {
-      auto val = static_cast<cudf::numeric_scalar<int32_t> const&>(s).value(stream);
+      auto val = static_cast<cudf::numeric_scalar<int32_t> const&>(s).value();
       return std::format("{}", val);
     }
     case cudf::type_id::INT64: {
-      auto val = static_cast<cudf::numeric_scalar<int64_t> const&>(s).value(stream);
+      auto val = static_cast<cudf::numeric_scalar<int64_t> const&>(s).value();
       return std::format("{}", val);
     }
     case cudf::type_id::UINT8: {
-      auto val = static_cast<cudf::numeric_scalar<uint8_t> const&>(s).value(stream);
+      auto val = static_cast<cudf::numeric_scalar<uint8_t> const&>(s).value();
       return std::format("{}", val);
     }
     case cudf::type_id::UINT16: {
-      auto val = static_cast<cudf::numeric_scalar<uint16_t> const&>(s).value(stream);
+      auto val = static_cast<cudf::numeric_scalar<uint16_t> const&>(s).value();
       return std::format("{}", val);
     }
     case cudf::type_id::UINT32: {
-      auto val = static_cast<cudf::numeric_scalar<uint32_t> const&>(s).value(stream);
+      auto val = static_cast<cudf::numeric_scalar<uint32_t> const&>(s).value();
       return std::format("{}", val);
     }
     case cudf::type_id::UINT64: {
-      auto val = static_cast<cudf::numeric_scalar<uint64_t> const&>(s).value(stream);
+      auto val = static_cast<cudf::numeric_scalar<uint64_t> const&>(s).value();
       return std::format("{}", val);
     }
     case cudf::type_id::FLOAT32: {
-      auto val = static_cast<cudf::numeric_scalar<float> const&>(s).value(stream);
+      auto val = static_cast<cudf::numeric_scalar<float> const&>(s).value();
       return std::format("{:g}", val);
     }
     case cudf::type_id::FLOAT64: {
-      auto val = static_cast<cudf::numeric_scalar<double> const&>(s).value(stream);
+      auto val = static_cast<cudf::numeric_scalar<double> const&>(s).value();
       return std::format("{:g}", val);
     }
     default: return "?";
@@ -364,7 +364,6 @@ std::string format_date_days(int32_t raw_days)
 // ---------------------------------------------------------------------------
 void format_rows_to_output(std::string& output,
                            cudf::table_view const& sliced_tv,
-                           ::cuda::stream_ref stream,
                            DebugFormat format,
                            std::vector<std::string> const& names,
                            cudf::size_type max_string_len)
@@ -376,7 +375,7 @@ void format_rows_to_output(std::string& output,
   std::vector<std::vector<std::string>> cells(num_cols);
   for (cudf::size_type c = 0; c < num_cols; ++c) {
     auto const& col = sliced_tv.column(c);
-    auto nulls      = copy_null_mask_to_host(col, stream);
+    auto nulls      = copy_null_mask_to_host(col);
     cells[c].resize(num_rows);
 
     auto tid = col.type().id();
@@ -452,7 +451,7 @@ void format_rows_to_output(std::string& output,
         std::vector<char> host_chars(chars_bytes);
         if (chars_bytes > 0) {
           cudaMemcpyAsync(host_chars.data(),
-                          scv.chars_begin(stream) + chars_start,
+                          scv.chars_begin() + chars_start,
                           chars_bytes,
                           cudaMemcpyDeviceToHost,
                           stream.get());
@@ -686,8 +685,7 @@ void format_rows_to_output(std::string& output,
 // debug_schema
 // ---------------------------------------------------------------------------
 
-void debug_schema(cucascade::data_batch& batch,
-                  ::cuda::stream_ref stream,
+void debug_schema(sirius::accel::data_batch& batch,
                   std::vector<std::string> const& col_names)
 {
   try {
@@ -739,8 +737,7 @@ void debug_schema(cucascade::data_batch& batch,
 // debug_nulls
 // ---------------------------------------------------------------------------
 
-void debug_nulls(cucascade::data_batch& batch,
-                 ::cuda::stream_ref stream,
+void debug_nulls(sirius::accel::data_batch& batch,
                  std::vector<std::string> const& col_names)
 {
   try {
@@ -786,9 +783,8 @@ void debug_nulls(cucascade::data_batch& batch,
 // debug_head
 // ---------------------------------------------------------------------------
 
-void debug_head(cucascade::data_batch& batch,
+void debug_head(sirius::accel::data_batch& batch,
                 cudf::size_type n,
-                ::cuda::stream_ref stream,
                 DebugFormat format,
                 std::vector<std::string> const& col_names,
                 cudf::size_type max_string_len)
@@ -816,7 +812,7 @@ void debug_head(cucascade::data_batch& batch,
     // cudf::slice for zero-copy row selection
     cudf::table_view sliced_tv = tv;
     if (keep < tv.num_rows()) {
-      auto slices = cudf::slice(tv, {0, keep}, stream);
+      auto slices = cudf::slice(tv, {0, keep});
       sliced_tv   = slices.front();
     }
 
@@ -835,7 +831,7 @@ void debug_head(cucascade::data_batch& batch,
                           tv.num_rows(),
                           num_cols,
                           sliced_tv.num_rows());
-    format_rows_to_output(output, sliced_tv, stream, format, names, max_string_len);
+    format_rows_to_output(output, sliced_tv, format, names, max_string_len);
 
     SIRIUS_LOG_DEBUG("{}", output);
 
@@ -850,8 +846,7 @@ void debug_head(cucascade::data_batch& batch,
 // debug_stats
 // ---------------------------------------------------------------------------
 
-void debug_stats(cucascade::data_batch& batch,
-                 ::cuda::stream_ref stream,
+void debug_stats(sirius::accel::data_batch& batch,
                  std::vector<std::string> const& col_names)
 {
   try {
@@ -910,17 +905,17 @@ void debug_stats(cucascade::data_batch& batch,
       }
 
       // Use cudf::minmax for combined min+max (1 kernel launch)
-      auto [min_scalar, max_scalar] = cudf::minmax(col, stream);
+      auto [min_scalar, max_scalar] = cudf::minmax(col);
 
       // Use cudf::reduce for SUM with widened output type
       auto sum_agg    = cudf::make_sum_aggregation<cudf::reduce_aggregation>();
       auto sum_type   = sum_output_type(col.type().id());
-      auto sum_scalar = cudf::reduce(col, *sum_agg, sum_type, stream);
+      auto sum_scalar = cudf::reduce(col, *sum_agg, sum_type);
 
       // All-NULL columns show NULL
-      std::string min_str = scalar_to_string(*min_scalar, col.type(), stream);
-      std::string max_str = scalar_to_string(*max_scalar, col.type(), stream);
-      std::string sum_str = scalar_to_string(*sum_scalar, sum_type, stream);
+      std::string min_str = scalar_to_string(*min_scalar, col.type());
+      std::string max_str = scalar_to_string(*max_scalar, col.type());
+      std::string sum_str = scalar_to_string(*sum_scalar, sum_type);
 
       output += std::format("[SIRIUS_DIAG]   {:<6d} {:<20s} {:<15s} {:>15s} {:>15s} {:>15s}\n",
                             static_cast<int>(c),
@@ -944,8 +939,7 @@ void debug_stats(cucascade::data_batch& batch,
 // debug_checksum
 // ---------------------------------------------------------------------------
 
-void debug_checksum(cucascade::data_batch& batch,
-                    ::cuda::stream_ref stream,
+void debug_checksum(sirius::accel::data_batch& batch,
                     std::vector<std::string> const& col_names)
 {
   try {
@@ -989,16 +983,16 @@ void debug_checksum(cucascade::data_batch& batch,
 
       // Step 1: Hash the single column (per D-10)
       cudf::table_view single_col_tv({col});
-      auto hash_col = cudf::hashing::xxhash_64(single_col_tv, 0, stream, mr);
+      auto hash_col = cudf::hashing::xxhash_64(single_col_tv, 0, mr);
 
       // Step 2: XOR reduce to single value (per D-10)
       auto xor_agg =
         cudf::make_bitwise_aggregation<cudf::reduce_aggregation>(cudf::bitwise_op::XOR);
       auto result = cudf::reduce(
-        hash_col->view(), *xor_agg, cudf::data_type{cudf::type_id::UINT64}, stream, mr);
+        hash_col->view(), *xor_agg, cudf::data_type{cudf::type_id::UINT64}, mr);
 
       auto& scalar      = static_cast<cudf::numeric_scalar<uint64_t> const&>(*result);
-      uint64_t checksum = scalar.is_valid(stream) ? scalar.value(stream) : 0;
+      uint64_t checksum = scalar.is_valid() ? scalar.value() : 0;
 
       // D-11: Output format with null count
       output += std::format(
@@ -1018,9 +1012,8 @@ void debug_checksum(cucascade::data_batch& batch,
 // debug_diff
 // ---------------------------------------------------------------------------
 
-void debug_diff(cucascade::data_batch& batch_a,
-                cucascade::data_batch& batch_b,
-                ::cuda::stream_ref stream,
+void debug_diff(sirius::accel::data_batch& batch_a,
+                sirius::accel::data_batch& batch_b,
                 cudf::size_type max_diff_rows,
                 cudf::size_type max_rows,
                 std::vector<std::string> const& col_names)
@@ -1101,8 +1094,8 @@ void debug_diff(cucascade::data_batch& batch_a,
     for (cudf::size_type c = 0; c < num_cols; ++c) {
       auto const& col_a = tv_a.column(c);
       auto const& col_b = tv_b.column(c);
-      auto nulls_a      = copy_null_mask_to_host(col_a, stream);
-      auto nulls_b      = copy_null_mask_to_host(col_b, stream);
+      auto nulls_a      = copy_null_mask_to_host(col_a);
+      auto nulls_b      = copy_null_mask_to_host(col_b);
 
       std::string name = (static_cast<std::size_t>(c) < col_names.size())
                            ? col_names[static_cast<std::size_t>(c)]
@@ -1183,7 +1176,7 @@ void debug_diff(cucascade::data_batch& batch_a,
             std::vector<char> host_chars(chars_bytes);
             if (chars_bytes > 0) {
               cudaMemcpyAsync(host_chars.data(),
-                              scv.chars_begin(stream) + chars_start,
+                              scv.chars_begin() + chars_start,
                               chars_bytes,
                               cudaMemcpyDeviceToHost,
                               stream.get());
@@ -1272,9 +1265,8 @@ void debug_diff(cucascade::data_batch& batch_a,
 // debug_sample
 // ---------------------------------------------------------------------------
 
-void debug_sample(cucascade::data_batch& batch,
+void debug_sample(sirius::accel::data_batch& batch,
                   cudf::size_type n,
-                  ::cuda::stream_ref stream,
                   DebugFormat format,
                   std::vector<std::string> const& col_names,
                   cudf::size_type max_string_len,
@@ -1318,7 +1310,7 @@ void debug_sample(cucascade::data_batch& batch,
 
     // If sampling all rows, skip gather and format directly
     if (keep >= tv.num_rows()) {
-      format_rows_to_output(output, tv, stream, format, names, max_string_len);
+      format_rows_to_output(output, tv, format, names, max_string_len);
       SIRIUS_LOG_DEBUG("{}", output);
       return;
     }
@@ -1336,16 +1328,15 @@ void debug_sample(cucascade::data_batch& batch,
     // Copy indices to GPU and call cudf::gather
     rmm::device_buffer dev_indices(indices.data(),
                                    static_cast<std::size_t>(keep) * sizeof(cudf::size_type),
-                                   stream,
                                    cudf::get_current_device_resource_ref());
     stream.sync();
 
     cudf::column_view indices_col(
       cudf::data_type{cudf::type_id::INT32}, keep, dev_indices.data(), nullptr, 0);
 
-    auto gathered = cudf::gather(tv, indices_col, cudf::out_of_bounds_policy::DONT_CHECK, stream);
+    auto gathered = cudf::gather(tv, indices_col, cudf::out_of_bounds_policy::DONT_CHECK);
 
-    format_rows_to_output(output, gathered->view(), stream, format, names, max_string_len);
+    format_rows_to_output(output, gathered->view(), format, names, max_string_len);
 
     SIRIUS_LOG_DEBUG("{}", output);
 

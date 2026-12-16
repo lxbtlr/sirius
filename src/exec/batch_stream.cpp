@@ -18,14 +18,14 @@
 
 #include "sirius/exception.hpp"
 
-#include <cucascade/data/data_batch.hpp>
+#include "accel/data_batch.hpp"
 
 #include <string>
 #include <utility>
 
 namespace sirius::exec {
 
-batch_stream::batch_stream(std::shared_ptr<cucascade::shared_data_repository> repo,
+batch_stream::batch_stream(std::shared_ptr<sirius::accel::data_repository> repo,
                            std::set<sender_id_t> expected)
   : _repo(std::move(repo)),
     _expected(std::move(expected)),
@@ -38,7 +38,7 @@ batch_stream::batch_stream(std::shared_ptr<cucascade::shared_data_repository> re
   }
 }
 
-bool batch_stream::push(std::shared_ptr<cucascade::data_batch> batch)
+bool batch_stream::push(std::shared_ptr<sirius::accel::data_batch> batch)
 {
   std::function<void()> on_data;
   {
@@ -98,7 +98,7 @@ void batch_stream::fail(std::exception_ptr error)
   if (eos_hook) { eos_hook(); }
 }
 
-std::shared_ptr<cucascade::data_batch> batch_stream::try_pull()
+std::shared_ptr<sirius::accel::data_batch> batch_stream::try_pull()
 {
   if (auto error = pending_error()) { std::rethrow_exception(error); }
   // Outside the lock — the repository is thread-safe, and holding _mutex here would make

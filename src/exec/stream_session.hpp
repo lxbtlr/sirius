@@ -74,7 +74,7 @@ class stream_session {
   // -----------------------------------------------------------------------
 
   /// @return false if terminal. @throws on unknown input id.
-  bool push(stream_id_t id, std::shared_ptr<cucascade::data_batch> batch);
+  bool push(stream_id_t id, std::shared_ptr<sirius::accel::data_batch> batch);
 
   /// Sender-set EOS. @throws on unknown input id or unexpected sender.
   void close_input(stream_id_t id, sender_id_t sender);
@@ -87,7 +87,7 @@ class stream_session {
   // -----------------------------------------------------------------------
 
   /// nullopt = nothing now, not EOS — use drained(id). @throws on unknown output id or poison.
-  std::optional<std::shared_ptr<cucascade::data_batch>> pull(stream_id_t id);
+  std::optional<std::shared_ptr<sirius::accel::data_batch>> pull(stream_id_t id);
 
   /// External threads only. @throws on unknown output id.
   void wait(stream_id_t id);

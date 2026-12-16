@@ -31,7 +31,6 @@ enum class byte_source_class : uint8_t {
   local_file,
   sirius_owned_s3,
   duckdb_native,
-  stream,
   unclassified
 };
 struct scan_source_policy {

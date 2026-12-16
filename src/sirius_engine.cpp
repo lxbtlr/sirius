@@ -45,7 +45,7 @@
 #include "meld/meld_units_pass.hpp"
 #endif
 
-#include <cucascade/memory/memory_space.hpp>
+#include "accel/memory_space.hpp"
 
 #include <algorithm>
 #include <memory>
@@ -353,9 +353,9 @@ void sirius_engine::initialize_internal(op::sirius_physical_operator& plan)
 
   sirius_physical_plan = &plan;
 
-  std::vector<cucascade::memory::memory_space const*> gpu_spaces;
+  std::vector<sirius::accel::memory_space const*> gpu_spaces;
   for (auto const* space :
-       runtime_.get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU)) {
+       runtime_.get_memory_manager().get_memory_spaces_for_tier(sirius::accel::tier::DEVICE)) {
     if (space != nullptr) { gpu_spaces.push_back(space); }
   }
 

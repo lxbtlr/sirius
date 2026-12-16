@@ -23,7 +23,7 @@
 
 #include <cuda/stream>
 
-#include <cucascade/memory/memory_reservation.hpp>
+#include "accel/memory_reservation.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -110,7 +110,7 @@ class itask {
   }
 
   // Execution function.
-  virtual void execute(::cuda::stream_ref stream) = 0;
+  virtual void execute() = 0;
 
   template <typename T>
   T* as() noexcept

@@ -199,8 +199,7 @@ class sirius_physical_table_scan : public sirius_physical_operator {
 
   std::unique_ptr<operator_data> get_next_task_input_data() override;
 
-  std::unique_ptr<operator_data> execute(const operator_data& input_data,
-                                         ::cuda::stream_ref stream) override;
+  std::unique_ptr<operator_data> execute(const operator_data& input_data) override;
 
  public:
   bool is_source() const override { return true; }

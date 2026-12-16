@@ -18,7 +18,7 @@
 
 #include "op/sirius_physical_operator.hpp"
 
-#include <cucascade/memory/memory_space.hpp>
+#include "accel/memory_space.hpp"
 
 #include <stdexcept>
 
@@ -42,10 +42,9 @@ class input_free_operator_data final : public operator_data {
     return operator_data_type::INPUT_FREE;
   }
 
-  void prepare_for_processing(cucascade::memory::memory_space const* requested_memory_space,
-                              ::cuda::stream_ref) override
+  void prepare_for_processing(sirius::accel::memory_space const* requested_memory_space) override
   {
-    _gpu_memory_space = const_cast<cucascade::memory::memory_space*>(requested_memory_space);
+    _gpu_memory_space = const_cast<sirius::accel::memory_space*>(requested_memory_space);
   }
 
   [[nodiscard]] std::size_t get_estimated_size_in_bytes() const override
@@ -58,17 +57,17 @@ class input_free_operator_data final : public operator_data {
    *
    * @throws std::runtime_error if preparation has not supplied a GPU space.
    */
-  [[nodiscard]] cucascade::memory::memory_space& get_gpu_memory_space() const
+  [[nodiscard]] sirius::accel::memory_space& get_gpu_memory_space() const
   {
     if (_gpu_memory_space == nullptr ||
-        _gpu_memory_space->get_tier() != cucascade::memory::Tier::GPU) {
+        _gpu_memory_space->get_tier() != sirius::accel::tier::DEVICE) {
       throw std::runtime_error("Input-free task requires preparation in its reserved GPU space");
     }
     return *_gpu_memory_space;
   }
 
  private:
-  cucascade::memory::memory_space* _gpu_memory_space = nullptr;
+  sirius::accel::memory_space* _gpu_memory_space = nullptr;
   std::size_t _estimated_bytes;
 };
 

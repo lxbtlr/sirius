@@ -26,9 +26,9 @@
 #include <telemetry/nvtx.hpp>
 
 // cucascade
-#include <cucascade/cudf/host_data_representation.hpp>
-#include <cucascade/data/data_batch.hpp>
-#include <cucascade/memory/common.hpp>
+#include "accel/representations.hpp"
+#include "accel/data_batch.hpp"
+#include "accel/tier.hpp"
 
 // sirius exceptions
 #include "sirius/exception.hpp"
@@ -61,7 +61,7 @@ sirius_physical_result_collector::sirius_physical_result_collector(
 }
 
 std::unique_ptr<operator_data> sirius_physical_result_collector::execute(
-  const operator_data& input_data, ::cuda::stream_ref stream)
+  const operator_data& input_data)
 {
   nvtx_scoped_range nvtx_range{"sirius_physical_result_collector::execute"};
   return std::make_unique<pipelineable_operator_data>(
@@ -122,8 +122,7 @@ duckdb::unique_ptr<duckdb::QueryResult> sirius_physical_materialized_collector::
     statement_type, properties, names, std::move(result_collection), props);
 }
 
-void sirius_physical_materialized_collector::sink(const operator_data& input_data,
-                                                  ::cuda::stream_ref stream)
+void sirius_physical_materialized_collector::sink(const operator_data& input_data)
 {
   nvtx_scoped_range nvtx_range{"sirius_physical_materialized_collector::sink"};
   auto& pipelineable_input  = dynamic_cast<const pipelineable_operator_data&>(input_data);
@@ -141,7 +140,7 @@ void sirius_physical_materialized_collector::sink(const operator_data& input_dat
   }
 
   auto sink_single_batch = [this, position, stream](
-                             std::shared_ptr<cucascade::data_batch> const& input_batch) {
+                             std::shared_ptr<sirius::accel::data_batch> const& input_batch) {
     // Acquire read-only access to inspect the batch
     auto ro    = input_batch->to_read_only();
     auto* data = ro.get_data();
@@ -152,14 +151,14 @@ void sirius_physical_materialized_collector::sink(const operator_data& input_dat
     }
     if (data->get_size_in_bytes() == 0) { return; }
 
-    std::optional<cucascade::read_only_data_batch> result_ro_opt;
+    std::optional<sirius::accel::read_only_data_batch> result_ro_opt;
 
-    if (data->get_current_tier() == cucascade::memory::Tier::GPU) {
+    if (data->get_current_tier() == sirius::accel::tier::DEVICE) {
       // Use clone_to to clone directly into HOST representation
       auto sirius_ctx  = _client_ctx.registered_state->Get<duckdb::SiriusContext>("sirius_state");
       auto& memory_mgr = sirius_ctx->get_memory_manager();
 
-      auto host_spaces = memory_mgr.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+      auto host_spaces = memory_mgr.get_memory_spaces_for_tier(sirius::accel::tier::HOST);
       if (host_spaces.empty()) {
         throw internal_exception(
           "[GPUPhysicalMaterializedCollector] No HOST memory space available for result "
@@ -176,7 +175,7 @@ void sirius_physical_materialized_collector::sink(const operator_data& input_dat
       auto next_batch_id = sirius::get_next_batch_id();
 
       auto host_reservation =
-        const_cast<cucascade::memory::memory_space*>(mem_space)->make_reservation_or_null(
+        const_cast<sirius::accel::memory_space*>(mem_space)->make_reservation_or_null(
           data->get_size_in_bytes());
 
       // clone_to: creates new batch with data converted to host_data_representation
@@ -189,17 +188,15 @@ void sirius_physical_materialized_collector::sink(const operator_data& input_dat
       }
       auto result_batch =
         host_reservation != nullptr
-          ? ro.clone_to<cucascade::host_data_representation>(
+          ? ro.clone_to<sirius::accel::host_data_representation>(
               registry,
               next_batch_id,
               *host_reservation,
-              stream,
               telemetry::quent_data_batch_probe::create(batch_telemetry(), next_batch_id))
-          : ro.clone_to<cucascade::host_data_representation>(
+          : ro.clone_to<sirius::accel::host_data_representation>(
               registry,
               next_batch_id,
               mem_space,
-              stream,
               telemetry::quent_data_batch_probe::create(batch_telemetry(), next_batch_id));
 
       // Access the result batch's data. Declared outside the if-block so result_ro outlives
@@ -207,16 +204,16 @@ void sirius_physical_materialized_collector::sink(const operator_data& input_dat
       result_ro_opt = result_batch->to_read_only();
       data          = result_ro_opt->get_data();
 
-    } else if (data->get_current_tier() != cucascade::memory::Tier::HOST) {
+    } else if (data->get_current_tier() != sirius::accel::tier::HOST) {
       // Data must be in HOST tier (i.e., cannot currently reside in DISK tier)
       throw invalid_input_exception(
         "[GPUPhysicalMaterializedCollector] Expected host_data_representation in HOST tier");
     }
     // Data already in HOST tier -- read directly through the read_only accessor
-    assert(dynamic_cast<const cucascade::host_data_representation*>(data) != nullptr);
+    assert(dynamic_cast<const sirius::accel::host_data_representation*>(data) != nullptr);
 
     using host_table_chunk_reader = ::sirius::op::result::host_table_chunk_reader;
-    auto const& host_table        = data->cast<cucascade::host_data_representation>();
+    auto const& host_table        = data->cast<sirius::accel::host_data_representation>();
     // host_table_chunk_reader expects get_host_table() and ->allocation to be non-null;
     // otherwise it will dereference a null unique_ptr (e.g. in column_reader::initialize).
     auto const* ht = host_table.get_host_table().get();

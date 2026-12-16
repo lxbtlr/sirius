@@ -82,8 +82,7 @@ class sirius_physical_gpu_values : public sirius_physical_operator {
    * read num_rows and never the sentinel values. EMPTY_RESULT: produces a
    * 0-row table with the declared schema.
    */
-  std::unique_ptr<operator_data> execute(const operator_data& input_data,
-                                         ::cuda::stream_ref stream) override;
+  std::unique_ptr<operator_data> execute(const operator_data& input_data) override;
 
   [[nodiscard]] std::size_t no_history_peak_memory_estimate(
     const input_stats& stats) const override;

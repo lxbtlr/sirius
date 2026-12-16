@@ -25,7 +25,7 @@
 
 #include <cuda/stream>
 
-#include <cucascade/data/data_batch.hpp>
+#include "accel/data_batch.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -57,11 +57,10 @@ class sirius_pipeline_itask : public parallel::itask {
    * the resulting data batches. The computation may involve reading input batches,
    * executing GPU operators, scanning database tables, etc.
    *
-   * @param stream CUDA stream used for device memory operations and kernel launches
-   * @return std::vector<std::shared_ptr<cucascade::data_batch>> The computed output
+   * @return std::vector<std::shared_ptr<sirius::accel::data_batch>> The computed output
    *         data batches, which may be empty if no output is produced.
    */
-  virtual std::unique_ptr<op::operator_data> compute_task(::cuda::stream_ref stream) = 0;
+  virtual std::unique_ptr<op::operator_data> compute_task() = 0;
 
   /**
    * @brief Publish the computed output batches to appropriate destinations.
@@ -72,7 +71,7 @@ class sirius_pipeline_itask : public parallel::itask {
    *
    * @param output_batches The data batches to publish (typically the result of compute_task())
    */
-  virtual void publish_output(op::operator_data& output_data, ::cuda::stream_ref stream) = 0;
+  virtual void publish_output(op::operator_data& output_data) = 0;
 
   /**
    * @brief Compute the full breakdown of the pre-execution memory reservation estimate.
@@ -90,15 +89,15 @@ class sirius_pipeline_itask : public parallel::itask {
    *         peak_memory_estimate, reservation_size, and had_history populated.
    */
   [[nodiscard]] virtual pipeline::reservation_size_info get_estimated_reservation_size_info(
-    const cucascade::memory::memory_space* target_space) const = 0;
+    const sirius::accel::memory_space* target_space) const = 0;
 
   /// @brief Get the output consumer operators for this task.
   virtual std::vector<op::sirius_physical_operator*> get_output_consumers() = 0;
 
-  void execute(::cuda::stream_ref stream) override
+  void execute() override
   {
-    auto output_batches = compute_task(stream);
-    if (output_batches) { publish_output(*output_batches, stream); }
+    auto output_batches = compute_task();
+    if (output_batches) { publish_output(*output_batches); }
   }
 
   // Tasks that can exist without an attached pipeline should override this.

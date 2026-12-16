@@ -27,16 +27,12 @@
 #include "pipeline/gpu_pipeline_task.hpp"
 #include "pipeline/task_submission.hpp"
 
-#include <cuda/stream>
-
-#include <cucascade/cudf/gpu_data_representation.hpp>
-#include <cucascade/cudf/host_data_representation.hpp>
-#include <cucascade/data/data_batch.hpp>
-#include <cucascade/memory/common.hpp>
-#include <cucascade/memory/memory_reservation.hpp>
-#include <cucascade/memory/memory_reservation_manager.hpp>
-#include <cucascade/memory/memory_space.hpp>
-#include <memory/sirius_memory_reservation_manager.hpp>
+#include "accel/representations.hpp"
+#include "accel/data_batch.hpp"
+#include "accel/tier.hpp"
+#include "accel/memory_reservation.hpp"
+#include "accel/reservation_manager.hpp"
+#include "accel/memory_space.hpp"
 
 #include <cstddef>
 #include <memory>
@@ -78,7 +74,7 @@ class convertible_gpu_pipeline_task : public convertible_data {
     std::unique_ptr<sirius::parallel::itask> task,
     sirius::exec::multi_index_priority_queue<sirius::parallel::itask>& queue,
     sirius::exec::query_lifecycle_registry& query_lifecycle,
-    cucascade::memory::memory_space const* source_space)
+    sirius::accel::memory_space const* source_space)
     : _task(std::move(task)),
       _queue(queue),
       _query_lifecycle(query_lifecycle),
@@ -134,7 +130,6 @@ class convertible_gpu_pipeline_task : public convertible_data {
    * non-blocking), attempts the conversion, and releases automatically via RAII.
    *
    * @param target_spaces  Candidate destination memory spaces (tried in order).
-   * @param stream         CUDA stream for asynchronous memory operations.
    * @param res_mgr        Reservation manager for acquiring memory in the target space.
    * @param blocking       When true, uses to_mutable() (blocks until exclusive lock acquired).
    *                       When false, never waits on a batch lock: a batch another thread
@@ -144,9 +139,8 @@ class convertible_gpu_pipeline_task : public convertible_data {
    *         totals are what actually moved.
    */
   std::optional<std::vector<std::size_t>> convert(
-    const std::vector<const cucascade::memory::memory_space*>& target_spaces,
-    ::cuda::stream_ref stream,
-    sirius::memory::sirius_memory_reservation_manager& res_mgr,
+    const std::vector<const sirius::accel::memory_space*>& target_spaces,
+    sirius::accel::reservation_manager& res_mgr,
     bool blocking = true) override
   {
     auto* operator_data = get_pipelineable_data();
@@ -163,7 +157,7 @@ class convertible_gpu_pipeline_task : public convertible_data {
       // one. A non-blocking request must not wait here on a batch another thread holds
       // exclusively (it could not convert it either), so it skips the batch instead.
       {
-        std::optional<cucascade::read_only_data_batch> ro;
+        std::optional<sirius::accel::read_only_data_batch> ro;
         if (blocking) {
           ro.emplace(batch->to_read_only());
         } else {
@@ -178,7 +172,7 @@ class convertible_gpu_pipeline_task : public convertible_data {
 
       // convert() re-applies the rule under the exclusive lock, since the batch may have moved.
       sirius::convertible_data_batch batch_converter(batch, _source_space);
-      auto result = batch_converter.convert(target_spaces, stream, res_mgr, blocking);
+      auto result = batch_converter.convert(target_spaces, res_mgr, blocking);
       if (result) {
         any_converted = true;
         for (std::size_t i = 0; i < result->size(); ++i) {
@@ -202,7 +196,7 @@ class convertible_gpu_pipeline_task : public convertible_data {
    * @param space The memory space to query.
    * @return Total size in bytes of the batches that could be inspected, 0 if none reside there.
    */
-  std::size_t bytes_in_space(cucascade::memory::memory_space* space) const override
+  std::size_t bytes_in_space(sirius::accel::memory_space* space) const override
   {
     auto* operator_data = get_pipelineable_data();
     if (!operator_data) { return 0; }
@@ -259,15 +253,14 @@ class convertible_gpu_pipeline_task : public convertible_data {
   sirius::exec::query_lifecycle_registry& _query_lifecycle;
   /// Non-owning and never null: the reservation manager that owns the space must outlive the
   /// wrapper, as it does for the executor that created it.
-  cucascade::memory::memory_space const* _source_space;
+  sirius::accel::memory_space const* _source_space;
 };
 
 /**
  * @brief Concrete convertible_data_provider that discovers convertible tasks in a task queue.
  *
  * Filters tasks by checking data_batches for batch_state::idle and a matching memory space.
- * Only batches in batch_state::idle are considered for conversion -- the new cucascade API
- * requires idle state before acquiring a mutable or read-only accessor.
+ * Only batches in batch_state::idle are considered for conversion.
  *
  * Non-gpu_pipeline_tasks and tasks without pipelineable_operator_data are silently skipped.
  */
@@ -299,7 +292,7 @@ class convertible_gpu_pipeline_task_provider : public convertible_data_provider 
    * @param front_to_back   Iteration direction.
    * @return A convertible_gpu_pipeline_task wrapping the matching task, or nullptr.
    */
-  std::unique_ptr<convertible_data> get_next_convertible(cucascade::memory::memory_space* space,
+  std::unique_ptr<convertible_data> get_next_convertible(sirius::accel::memory_space* space,
                                                          bool front_to_back) override
   {
     auto task = _queue.mutable_pop_if(
@@ -326,7 +319,7 @@ class convertible_gpu_pipeline_task_provider : public convertible_data_provider 
    * @return A vector of convertible_gpu_pipeline_task wrappers (may be empty).
    */
   std::vector<std::unique_ptr<convertible_data>> get_all_convertible(
-    cucascade::memory::memory_space* space,
+    sirius::accel::memory_space* space,
     bool front_to_back,
     [[maybe_unused]] bool ignore_subscribed = true) override
   {
@@ -355,14 +348,14 @@ class convertible_gpu_pipeline_task_provider : public convertible_data_provider 
    * @return true if the task has at least one matching batch in batch_state::idle.
    */
   static bool has_matching_batches(sirius::parallel::itask& task,
-                                   cucascade::memory::memory_space* space)
+                                   sirius::accel::memory_space* space)
   {
     auto* operator_data = convertible_gpu_pipeline_task::get_pipelineable_data(task);
     if (!operator_data) { return false; }
 
     for (const auto& batch : operator_data->get_data_batches()) {
       if (!batch) { continue; }
-      if (batch->get_state() != cucascade::batch_state::idle) { continue; }
+      if (batch->get_state() != sirius::accel::batch_state::idle) { continue; }
       auto ro = batch->try_to_read_only();
       if (!ro) { continue; }
       if (ro->get_memory_space() == space) { return true; }

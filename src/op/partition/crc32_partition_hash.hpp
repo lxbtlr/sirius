@@ -78,7 +78,6 @@ class crc32_partition_hash {
    *
    * @param keys Partition-key columns, in the same order StarRocks folds them.
    * @param decimal_keys One `decimal_key` per DECIMAL key column (empty if there are none).
-   * @param stream CUDA stream used for kernel launches and device allocations.
    * @param mr Device memory resource used to allocate the output.
    *
    * @return A device buffer of `keys.num_rows()` uint32 hashes (seed 0). Reducing to a partition
@@ -86,7 +85,6 @@ class crc32_partition_hash {
    */
   static rmm::device_uvector<uint32_t> compute(cudf::table_view const& keys,
                                                std::vector<decimal_key> const& decimal_keys,
-                                               ::cuda::stream_ref stream,
                                                rmm::device_async_resource_ref mr);
 };
 

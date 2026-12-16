@@ -74,8 +74,7 @@ class sirius_physical_ungrouped_aggregate_merge : public sirius_physical_operato
  public:
   bool is_sink() const override { return true; }
 
-  std::unique_ptr<operator_data> execute(const operator_data& input_data,
-                                         ::cuda::stream_ref stream) override;
+  std::unique_ptr<operator_data> execute(const operator_data& input_data) override;
 
  private:
   [[nodiscard]] std::size_t empty_input_size_estimate() const;

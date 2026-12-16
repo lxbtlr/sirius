@@ -24,7 +24,7 @@
 #include "exec/query_lifecycle_registry.hpp"
 #include "log/sink.hpp"
 #include "memory/resource_ref_utils.hpp"
-#include "memory/sirius_memory_reservation_manager.hpp"
+#include "accel/reservation_manager.hpp"
 #include "op/dynamic_filter/dynamic_filter_stats.hpp"
 #include "op/scan/table_scan/bound_read_view.hpp"
 #include "op/scan/table_scan/scan_contract.hpp"
@@ -873,8 +873,8 @@ class SiriusContext : public ClientContextState {
   }
 
   /// \brief Get the memory reservation manager.
-  [[nodiscard]] sirius::memory::sirius_memory_reservation_manager& get_memory_manager();
-  [[nodiscard]] const sirius::memory::sirius_memory_reservation_manager& get_memory_manager() const;
+  [[nodiscard]] sirius::accel::reservation_manager& get_memory_manager();
+  [[nodiscard]] const sirius::accel::reservation_manager& get_memory_manager() const;
 
   /// \brief The data repository manager owned by @p query_id's query
   /// \return The manager, or nullptr
@@ -903,9 +903,9 @@ class SiriusContext : public ClientContextState {
 
   /// \brief Get the downgrade executor for a specific memory space.
   [[nodiscard]] sirius::parallel::downgrade_executor& get_downgrade_executor(
-    cucascade::memory::memory_space_id space_id);
+    sirius::accel::memory_space_id space_id);
   [[nodiscard]] const sirius::parallel::downgrade_executor& get_downgrade_executor(
-    cucascade::memory::memory_space_id space_id) const;
+    sirius::accel::memory_space_id space_id) const;
 
   /// \brief Get all downgrade executors.
   [[nodiscard]] const std::vector<std::unique_ptr<sirius::parallel::downgrade_executor>>&
@@ -1149,7 +1149,7 @@ class SiriusContext : public ClientContextState {
   // supports hardware decompression. Emplaced in initialize(), reset in
   // release_resources(); RAII restores the variable's prior state on destruction.
   std::optional<sirius::util::env_guard> hw_decompression_env_guard_;
-  std::unique_ptr<sirius::memory::sirius_memory_reservation_manager> memory_manager_;
+  std::unique_ptr<sirius::accel::reservation_manager> memory_manager_;
   // Session-lifetime cache of GPU-resident, pinned cuVS ANN indexes. Declared
   // after memory_manager_ so it is destroyed before it: each entry holds a
   // reservation into the manager's GPU spaces, so the manager must outlive the

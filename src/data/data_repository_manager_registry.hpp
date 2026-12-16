@@ -18,7 +18,7 @@
 
 #include "query_id.hpp"
 
-#include <cucascade/data/data_repository_manager.hpp>
+#include "accel/repository_manager.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -33,7 +33,7 @@
 namespace sirius::data {
 
 /**
- * @brief Owns one `cucascade::shared_data_repository_manager` per in-flight query.
+ * @brief Owns one `sirius::accel::repository_manager` per in-flight query.
  *
  * Replaces the single SiriusContext-wide manager. Operator ids restart at 0 for every query
  * (see `pipeline::assign_operator_ids`), so the `{operator_id, port_id}` repository keys are
@@ -51,10 +51,10 @@ namespace sirius::data {
  */
 class data_repository_manager_registry {
  public:
-  using manager_type           = cucascade::shared_data_repository_manager;
+  using manager_type           = sirius::accel::repository_manager;
   using manager_ptr            = std::shared_ptr<manager_type>;
   using leaked_repository_info = manager_type::leaked_repository_info;
-  using repository_type        = cucascade::shared_data_repository;
+  using repository_type        = sirius::accel::data_repository;
   /// Reorders a query's repositories, in place, into the order a spill sweep visits them: those
   /// whose batches are needed latest first. Called once per sweep, from any thread, for as long
   /// as the query's manager is registered.

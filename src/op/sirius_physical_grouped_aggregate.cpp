@@ -191,12 +191,12 @@ sirius_physical_grouped_aggregate::wide_integer_sum_partial_types() const
 }
 
 std::unique_ptr<operator_data> sirius_physical_grouped_aggregate::execute(
-  const operator_data& input_data, ::cuda::stream_ref stream)
+  const operator_data& input_data)
 {
   nvtx_scoped_range nvtx_range{"sirius_physical_grouped_aggregate::execute"};
   auto& input               = dynamic_cast<const pipelineable_operator_data&>(input_data);
   const auto& input_batches = input.get_read_only_batches();
-  std::vector<std::shared_ptr<::cucascade::data_batch>> results;
+  std::vector<std::shared_ptr<::sirius::accel::data_batch>> results;
   auto const carried = make_carried_block_layout(aggregate_slots);
   for (auto const& input_batch : input_batches) {
     auto* space = input_batch.get_memory_space();
@@ -210,7 +210,6 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate::execute(
         cudf_aggregate_struct_col_indices,
         grouping_set_keys,
         grouping_functions,
-        stream,
         *space,
         batch_telemetry(),
         cudf_aggregate_input_max_abs,
@@ -229,7 +228,6 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate::execute(
       cudf_aggregate_struct_col_indices,
       carried.inputs,
       carried.order,
-      stream,
       *space,
       batch_telemetry(),
       cudf_aggregate_input_max_abs,

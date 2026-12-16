@@ -756,7 +756,7 @@ static std::optional<dense_count_join_detection> detect_dense_count_join(
   // Smallest GPU: a task plans a full-width histogram on whichever device it lands on, so sizing
   // off the largest admits a histogram the smallest cannot hold.
   std::optional<std::uint64_t> capacity;
-  for (auto const* space : manager.get_memory_spaces_for_tier(cucascade::memory::Tier::GPU)) {
+  for (auto const* space : manager.get_memory_spaces_for_tier(sirius::accel::tier::DEVICE)) {
     if (space == nullptr) { continue; }
     auto const space_bytes = space->get_max_memory();
     capacity               = capacity.has_value() ? std::min(*capacity, space_bytes) : space_bytes;

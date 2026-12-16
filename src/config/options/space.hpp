@@ -6,7 +6,7 @@
 #include "config/size.hpp"
 #include "config/validators.hpp"
 
-#include <cucascade/memory/config.hpp>
+#include "accel/accel_memory_config.hpp"
 
 #include <cstddef>
 #include <string>
@@ -16,19 +16,19 @@
 namespace sirius::config {
 
 namespace detail {
-inline const cucascade::memory::gpu_memory_space_config& gpu_space_defaults()
+inline const sirius::accel::device_memory_space_config& gpu_space_defaults()
 {
-  static const cucascade::memory::gpu_memory_space_config value{};
+  static const sirius::accel::device_memory_space_config value{};
   return value;
 }
-inline const cucascade::memory::host_memory_space_config& host_space_defaults()
+inline const sirius::accel::host_memory_space_config& host_space_defaults()
 {
-  static const cucascade::memory::host_memory_space_config value{};
+  static const sirius::accel::host_memory_space_config value{};
   return value;
 }
-inline const cucascade::memory::disk_memory_space_config& disk_space_defaults()
+inline const sirius::accel::disk_memory_space_config& disk_space_defaults()
 {
-  static const cucascade::memory::disk_memory_space_config value{};
+  static const sirius::accel::disk_memory_space_config value{};
   return value;
 }
 }  // namespace detail

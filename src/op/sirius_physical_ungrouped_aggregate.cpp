@@ -51,8 +51,8 @@
 
 #include <rmm/resource_ref.hpp>
 
-#include <cucascade/cudf/gpu_data_representation.hpp>
-#include <cucascade/data/data_batch.hpp>
+#include "accel/representations.hpp"
+#include "accel/data_batch.hpp"
 
 #include <limits>
 #include <optional>
@@ -102,11 +102,10 @@ ScalarType& scalar_cast(cudf::scalar& s)
 
 template <typename T>
 std::unique_ptr<cudf::scalar> make_numeric_scalar_with_value(cudf::data_type type,
-                                                             T value,
-                                                             ::cuda::stream_ref stream)
+                                                             T value)
 {
-  auto out = cudf::make_numeric_scalar(type, stream);
-  scalar_cast<cudf::numeric_scalar<T>>(*out).set_value(value, stream);
+  auto out = cudf::make_numeric_scalar(type);
+  scalar_cast<cudf::numeric_scalar<T>>(*out).set_value(value);
   return out;
 }
 
@@ -354,7 +353,6 @@ aggregate_layout build_aggregate_layout(
 std::unique_ptr<cudf::column> make_avg_column(const cudf::column_view& sum_view,
                                               const cudf::column_view& count_view,
                                               const duckdb::LogicalType& return_type,
-                                              ::cuda::stream_ref stream,
                                               rmm::device_async_resource_ref memory_resource)
 {
   // The merged sum/count columns are already single-row, so divide them on-device
@@ -366,31 +364,29 @@ std::unique_ptr<cudf::column> make_avg_column(const cudf::column_view& sum_view,
   if (cudf::is_fixed_point(out_type)) {
     // DECIMAL output: divide directly in fixed-point to preserve precision.
     return cudf::binary_operation(
-      sum_view, count_view, cudf::binary_operator::DIV, out_type, stream, memory_resource);
+      sum_view, count_view, cudf::binary_operator::DIV, out_type, memory_resource);
   }
 
   // Non-DECIMAL output (typically DOUBLE).
-  auto avg_f64 = average_as_double(sum_view, count_view, stream, memory_resource);
+  auto avg_f64 = average_as_double(sum_view, count_view, memory_resource);
   if (out_type.id() == cudf::type_id::FLOAT64) { return avg_f64; }
   // Defensive: cast to the requested numeric return type if it isn't already FLOAT64.
-  return cudf::cast(avg_f64->view(), out_type, stream, memory_resource);
+  return cudf::cast(avg_f64->view(), out_type, memory_resource);
 }
 
 std::unique_ptr<cudf::column> make_count_distinct_column(
   const cudf::column_view& set_view,
-  ::cuda::stream_ref stream,
   rmm::device_async_resource_ref memory_resource)
 {
   auto count = cudf::cast(
-    cudf::lists::count_elements(cudf::lists_column_view{set_view}, stream, memory_resource)->view(),
+    cudf::lists::count_elements(cudf::lists_column_view{set_view}, memory_resource)->view(),
     cudf::data_type{cudf::type_id::INT64},
-    stream,
     memory_resource);
   // COLLECT_SET over an empty or all-NULL input gives a NULL list, whose count is 0.
   if (!count->has_nulls()) { return count; }
   auto const zero =
-    make_numeric_scalar_with_value<int64_t>(cudf::data_type{cudf::type_id::INT64}, 0, stream);
-  return cudf::replace_nulls(count->view(), *zero, stream, memory_resource);
+    make_numeric_scalar_with_value<int64_t>(cudf::data_type{cudf::type_id::INT64}, 0);
+  return cudf::replace_nulls(count->view(), *zero, memory_resource);
 }
 
 }  // namespace
@@ -438,25 +434,25 @@ std::size_t sirius_physical_ungrouped_aggregate::no_history_peak_memory_estimate
 }
 
 std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate::execute(
-  const operator_data& input_data, ::cuda::stream_ref stream)
+  const operator_data& input_data)
 {
   nvtx_scoped_range nvtx_range{"sirius_physical_ungrouped_aggregate::execute"};
   auto& input               = dynamic_cast<const pipelineable_operator_data&>(input_data);
   const auto& input_batches = input.get_read_only_batches();
   if (aggregates.empty()) {
     return std::make_unique<pipelineable_operator_data>(
-      std::vector<std::shared_ptr<cucascade::data_batch>>{});
+      std::vector<std::shared_ptr<sirius::accel::data_batch>>{});
   }
 
   auto layout = build_aggregate_layout(aggregates);
-  std::vector<std::shared_ptr<cucascade::data_batch>> outputs;
+  std::vector<std::shared_ptr<sirius::accel::data_batch>> outputs;
   outputs.reserve(input_batches.size());
 
   for (auto const& batch : input_batches) {
     auto* space = batch.get_memory_space();
     if (!space) { continue; }
 
-    auto view = batch.get_data()->cast<cucascade::gpu_table_representation>().get_table_view();
+    auto view = batch.get_data()->cast<sirius::accel::device_data_representation>().get_table_view();
 
     std::vector<std::unique_ptr<cudf::column>> cols;
     cols.reserve(layout.local_types.size());
@@ -482,7 +478,7 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate::execute(
       }
       if (!candidates.empty()) {
         widened_decimal_inputs =
-          sums_to_widen(view, candidates, stream, space->get_default_allocator());
+          sums_to_widen(view, candidates, space->get_default_allocator());
       }
     }
     // DECIMAL128 SUM and AVG inputs whose values in this batch provably keep the sum within 64
@@ -503,7 +499,7 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate::execute(
       }
       if (!candidates.empty()) {
         narrowed_decimal_inputs =
-          decimal_sums_to_narrow(view, candidates, stream, space->get_default_allocator());
+          decimal_sums_to_narrow(view, candidates, space->get_default_allocator());
       }
     }
 
@@ -511,16 +507,16 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate::execute(
       switch (spec.kind) {
         case aggregate_kind::COUNT_STAR: {
           auto scalar = make_numeric_scalar_with_value<int64_t>(
-            cudf::data_type{cudf::type_id::INT64}, static_cast<int64_t>(view.num_rows()), stream);
-          cols.push_back(cudf::make_column_from_scalar(*scalar, 1, stream));
+            cudf::data_type{cudf::type_id::INT64}, static_cast<int64_t>(view.num_rows()));
+          cols.push_back(cudf::make_column_from_scalar(*scalar, 1));
           break;
         }
         case aggregate_kind::COUNT: {
           auto col    = view.column(static_cast<cudf::size_type>(spec.input_idx));
           auto agg_op = cudf::make_count_aggregation<cudf::reduce_aggregation>();
           auto scalar =
-            cudf::reduce(col, *agg_op, cudf::data_type(cudf::type_id::INT64), std::nullopt, stream);
-          cols.push_back(cudf::make_column_from_scalar(*scalar, 1, stream));
+            cudf::reduce(col, *agg_op, cudf::data_type(cudf::type_id::INT64), std::nullopt);
+          cols.push_back(cudf::make_column_from_scalar(*scalar, 1));
           break;
         }
         case aggregate_kind::COUNT_DISTINCT: {
@@ -529,20 +525,20 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate::execute(
           auto agg_op   = cudf::make_collect_set_aggregation<cudf::reduce_aggregation>(
             cudf::null_policy::EXCLUDE, cudf::null_equality::EQUAL, cudf::nan_equality::ALL_EQUAL);
           auto scalar = cudf::reduce(
-            col, *agg_op, cudf::data_type{cudf::type_id::LIST}, std::nullopt, stream, mr);
-          cols.push_back(cudf::make_column_from_scalar(*scalar, 1, stream, mr));
+            col, *agg_op, cudf::data_type{cudf::type_id::LIST}, std::nullopt, mr);
+          cols.push_back(cudf::make_column_from_scalar(*scalar, 1, mr));
           break;
         }
         case aggregate_kind::LIST: {
           auto const mr  = space->get_default_allocator();
           auto const col = view.column(static_cast<cudf::size_type>(spec.input_idx));
-          auto scalar    = cudf::list_scalar{col, col.size() != 0, stream, mr};
-          cols.push_back(cudf::make_column_from_scalar(scalar, 1, stream, mr));
+          auto scalar    = cudf::list_scalar{col, col.size() != 0, mr};
+          cols.push_back(cudf::make_column_from_scalar(scalar, 1, mr));
           break;
         }
         case aggregate_kind::STDDEV_SAMP: {
           cols.push_back(local_stddev_state(
-            view.column(spec.input_idx), stream, space->get_default_allocator()));
+            view.column(spec.input_idx), space->get_default_allocator()));
           break;
         }
         case aggregate_kind::FIRST: {
@@ -553,16 +549,16 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate::execute(
             // non-fixed-width types (e.g. STRING), so build a typed, invalid scalar
             // that works for any column type.
             first_scalar = cudf::make_default_constructed_scalar(
-              col.type(), stream, cudf::get_current_device_resource_ref());
-            first_scalar->set_valid_async(false, stream);
+              col.type(), cudf::get_current_device_resource_ref());
+            first_scalar->set_valid_async(false);
           } else {
             first_scalar =
-              cudf::get_element(col, 0, stream, cudf::get_current_device_resource_ref());
+              cudf::get_element(col, 0, cudf::get_current_device_resource_ref());
           }
-          cols.push_back(cudf::make_column_from_scalar(*first_scalar, 1, stream));
+          cols.push_back(cudf::make_column_from_scalar(*first_scalar, 1));
           auto count = make_numeric_scalar_with_value<int64_t>(
-            cudf::data_type{cudf::type_id::INT64}, static_cast<int64_t>(view.num_rows()), stream);
-          cols.push_back(cudf::make_column_from_scalar(*count, 1, stream));
+            cudf::data_type{cudf::type_id::INT64}, static_cast<int64_t>(view.num_rows()));
+          cols.push_back(cudf::make_column_from_scalar(*count, 1));
           break;
         }
         case aggregate_kind::SUM:
@@ -593,7 +589,7 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate::execute(
           if (spec.wide_integer_sum) {
             // INTEGER or BIGINT: aggregate inputs keep their native carriers, and
             // wide_integer_sum rejects any other type.
-            partial = wide_integer_sum(col, stream, space->get_default_allocator());
+            partial = wide_integer_sum(col, space->get_default_allocator());
           } else {
             if (spec.returns_hugeint && !is_decimal) {
               // cuDF cannot reduce integers into a decimal: sum_no_overflow and SMALLINT or
@@ -606,7 +602,7 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate::execute(
                   col.type().id() == cudf::type_id::DECIMAL64) {
                 auto const wide = cudf::data_type(cudf::type_id::DECIMAL128, col.type().scale());
                 if (widened_decimal_inputs.contains(static_cast<int>(spec.input_idx))) {
-                  casted_col = cudf::cast(col, wide, stream, space->get_default_allocator());
+                  casted_col = cudf::cast(col, wide, space->get_default_allocator());
                   col        = casted_col->view();
                 } else {
                   widen_partial_to = wide;
@@ -615,7 +611,6 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate::execute(
                 widen_partial_to = col.type();
                 casted_col       = cudf::cast(col,
                                         *narrowed_decimal_sum_type(col.type()),
-                                        stream,
                                         space->get_default_allocator());
                 col              = casted_col->view();
               }
@@ -630,16 +625,16 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate::execute(
               if (col.type().id() == cudf::type_id::INT8 ||
                   col.type().id() == cudf::type_id::INT16 ||
                   col.type().id() == cudf::type_id::INT32) {
-                casted_col = cudf::cast(col, cudf::data_type(cudf::type_id::INT64), stream);
+                casted_col = cudf::cast(col, cudf::data_type(cudf::type_id::INT64));
                 col        = casted_col->view();
               }
               out_type = col.type();
             }
-            auto scalar = cudf::reduce(col, *agg_op, out_type, std::nullopt, stream);
-            partial     = cudf::make_column_from_scalar(*scalar, 1, stream);
+            auto scalar = cudf::reduce(col, *agg_op, out_type, std::nullopt);
+            partial     = cudf::make_column_from_scalar(*scalar, 1);
             if (widen_partial_to) {
               partial = cudf::cast(
-                partial->view(), *widen_partial_to, stream, space->get_default_allocator());
+                partial->view(), *widen_partial_to, space->get_default_allocator());
             }
           }
           cols.push_back(std::move(partial));
@@ -650,14 +645,13 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate::execute(
             if (!col.nullable() || col.null_count() == 0) {
               count_scalar =
                 make_numeric_scalar_with_value<int64_t>(cudf::data_type{cudf::type_id::INT64},
-                                                        static_cast<int64_t>(view.num_rows()),
-                                                        stream);
+                                                        static_cast<int64_t>(view.num_rows()));
             } else {
               auto count_agg = cudf::make_count_aggregation<cudf::reduce_aggregation>();
               count_scalar   = cudf::reduce(
-                col, *count_agg, cudf::data_type{cudf::type_id::INT64}, std::nullopt, stream);
+                col, *count_agg, cudf::data_type{cudf::type_id::INT64}, std::nullopt);
             }
-            cols.push_back(cudf::make_column_from_scalar(*count_scalar, 1, stream));
+            cols.push_back(cudf::make_column_from_scalar(*count_scalar, 1));
           }
           break;
         }
@@ -669,10 +663,10 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate::execute(
     // on `stream`; the constructor records the writer event for downstream
     // cross-device readers.
     auto out_repr =
-      std::make_unique<cucascade::gpu_table_representation>(std::move(out_table), *space, stream);
-    std::unique_ptr<cucascade::idata_representation> output_data = std::move(out_repr);
+      std::make_unique<sirius::accel::device_data_representation>(std::move(out_table), *space);
+    std::unique_ptr<sirius::accel::idata_representation> output_data = std::move(out_repr);
     auto const batch_id                                          = ::sirius::get_next_batch_id();
-    outputs.push_back(cucascade::data_batch::make(
+    outputs.push_back(sirius::accel::data_batch::make(
       batch_id,
       std::move(output_data),
       telemetry::quent_data_batch_probe::create(batch_telemetry(), batch_id)));
@@ -719,12 +713,12 @@ sirius_physical_ungrouped_aggregate_merge::sirius_physical_ungrouped_aggregate_m
 }
 
 std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate_merge::execute(
-  const operator_data& input_data, ::cuda::stream_ref stream)
+  const operator_data& input_data)
 {
   nvtx_scoped_range nvtx_range{"sirius_physical_ungrouped_aggregate_merge::execute"};
   if (aggregates.empty()) {
     return std::make_unique<pipelineable_operator_data>(
-      std::vector<std::shared_ptr<cucascade::data_batch>>{});
+      std::vector<std::shared_ptr<sirius::accel::data_batch>>{});
   }
 
   if (auto const* empty = dynamic_cast<input_free_operator_data const*>(&input_data)) {
@@ -739,9 +733,9 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate_merge::execut
         has_physical_overrides() ? get_physical_types()[i] : sirius::require_cudf_type(types[i]);
       if (kind == aggregate_kind::COUNT_STAR || kind == aggregate_kind::COUNT ||
           kind == aggregate_kind::COUNT_DISTINCT) {
-        auto zero = sirius::make_constant_column<int64_t>(0, 1, stream, mr);
+        auto zero = sirius::make_constant_column<int64_t>(0, 1, mr);
         if (zero->type() != physical_type) {
-          zero = cudf::cast(zero->view(), physical_type, stream, mr);
+          zero = cudf::cast(zero->view(), physical_type, mr);
         }
         columns.push_back(std::move(zero));
       } else if (kind == aggregate_kind::LIST) {
@@ -749,19 +743,19 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate_merge::execut
           sirius::ast::require_aggregate(aggregates[i].get(), "empty list aggregate");
         auto prototype = cudf::make_empty_lists_column(
           sirius::require_cudf_type(agg.arguments()[0]->return_type()));
-        columns.push_back(sirius::make_null_column(prototype->view(), 1, stream, mr));
+        columns.push_back(sirius::make_null_column(prototype->view(), 1, mr));
       } else if (cudf::is_fixed_width(physical_type)) {
         columns.push_back(
-          cudf::make_fixed_width_column(physical_type, 1, cudf::mask_state::ALL_NULL, stream, mr));
+          cudf::make_fixed_width_column(physical_type, 1, cudf::mask_state::ALL_NULL, mr));
       } else {
         auto prototype = sirius::make_empty_table(duckdb::vector<sirius::logical_type>{types[i]});
-        columns.push_back(sirius::make_null_column(prototype->view().column(0), 1, stream, mr));
+        columns.push_back(sirius::make_null_column(prototype->view().column(0), 1, mr));
       }
     }
     auto table = std::make_unique<cudf::table>(std::move(columns));
     return std::make_unique<pipelineable_operator_data>(
-      std::vector<std::shared_ptr<cucascade::data_batch>>{
-        sirius::make_data_batch(std::move(table), space, stream, batch_telemetry())});
+      std::vector<std::shared_ptr<sirius::accel::data_batch>>{
+        sirius::make_data_batch(std::move(table), space, batch_telemetry())});
   }
 
   auto const& input  = dynamic_cast<pipelineable_operator_data const&>(input_data);
@@ -772,14 +766,14 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate_merge::execut
       "input_free_operator_data");
   }
 
-  cucascade::memory::memory_space* space = input_batches[0].get_memory_space();
+  sirius::accel::memory_space* space = input_batches[0].get_memory_space();
   if (space == nullptr) {
     throw sirius::internal_exception(
       "[sirius_physical_ungrouped_aggregate_merge::execute] input batch has no memory space");
   }
 
   auto layout = build_aggregate_layout(aggregates);
-  std::shared_ptr<cucascade::data_batch> merged_batch;
+  std::shared_ptr<sirius::accel::data_batch> merged_batch;
   if (input_batches.size() == 1) {
     merged_batch = input.get_data_batches()[0];  // forward the owned input batch (idle at park)
   } else {
@@ -794,15 +788,14 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate_merge::execut
       std::vector<cudf::column_view> partials;
       for (auto const& batch : input_batches) {
         partials.push_back(
-          batch.get_data()->cast<cucascade::gpu_table_representation>().get_table_view().column(
+          batch.get_data()->cast<sirius::accel::device_data_representation>().get_table_view().column(
             static_cast<cudf::size_type>(spec.local_sum_idx)));
       }
-      require_decimal128_partial_sums_in_range(partials, stream, space->get_default_allocator());
+      require_decimal128_partial_sums_in_range(partials, space->get_default_allocator());
     }
     merged_batch = gpu_merge_impl::merge_ungrouped_aggregate(input_batches,
                                                              layout.merge_kinds,
                                                              layout.merge_nth_index,
-                                                             stream,
                                                              *space,
                                                              batch_telemetry(),
                                                              first_row_counts);
@@ -810,13 +803,13 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate_merge::execut
 
   if (!layout.has_first && !layout.has_avg && !layout.has_stddev && !layout.has_count_distinct) {
     return std::make_unique<pipelineable_operator_data>(
-      std::vector<std::shared_ptr<cucascade::data_batch>>{std::move(merged_batch)});
+      std::vector<std::shared_ptr<sirius::accel::data_batch>>{std::move(merged_batch)});
   }
 
   // Acquire read access to merged batch to extract table
   auto merged_ro = merged_batch->to_read_only();
   auto merged_view =
-    merged_ro.get_data()->cast<cucascade::gpu_table_representation>().get_table_view();
+    merged_ro.get_data()->cast<sirius::accel::device_data_representation>().get_table_view();
 
   std::vector<std::unique_ptr<cudf::column>> output_cols;
   output_cols.reserve(layout.aggregates.size());
@@ -826,36 +819,36 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate_merge::execut
       auto const& count_view =
         merged_view.column(static_cast<cudf::size_type>(spec.local_count_idx));
       output_cols.push_back(make_avg_column(
-        sum_view, count_view, spec.return_type, stream, cudf::get_current_device_resource_ref()));
+        sum_view, count_view, spec.return_type, cudf::get_current_device_resource_ref()));
     } else if (spec.kind == aggregate_kind::COUNT_DISTINCT) {
       auto const& set_view = merged_view.column(static_cast<cudf::size_type>(spec.local_sum_idx));
       output_cols.push_back(
-        make_count_distinct_column(set_view, stream, space->get_default_allocator()));
+        make_count_distinct_column(set_view, space->get_default_allocator()));
     } else if (spec.kind == aggregate_kind::STDDEV_SAMP) {
       output_cols.push_back(finalize_stddev(
-        merged_view.column(spec.local_sum_idx), stream, space->get_default_allocator()));
+        merged_view.column(spec.local_sum_idx), space->get_default_allocator()));
     } else {
       auto const& col_view = merged_view.column(static_cast<cudf::size_type>(spec.local_sum_idx));
-      output_cols.push_back(std::make_unique<cudf::column>(col_view, stream));
+      output_cols.push_back(std::make_unique<cudf::column>(col_view));
     }
   }
 
   auto out_table = std::make_unique<cudf::table>(
-    std::move(output_cols), stream, cudf::get_current_device_resource_ref());
+    std::move(output_cols), cudf::get_current_device_resource_ref());
   // STREAM-LINEAGE: cudf::table ctor + make_avg_column write on `stream`;
   // the constructor records the writer event for downstream cross-device
   // readers.
   auto out_repr =
-    std::make_unique<cucascade::gpu_table_representation>(std::move(out_table), *space, stream);
-  std::unique_ptr<cucascade::idata_representation> output_data = std::move(out_repr);
+    std::make_unique<sirius::accel::device_data_representation>(std::move(out_table), *space);
+  std::unique_ptr<sirius::accel::idata_representation> output_data = std::move(out_repr);
   auto const batch_id                                          = ::sirius::get_next_batch_id();
-  auto output_batch                                            = cucascade::data_batch::make(
+  auto output_batch                                            = sirius::accel::data_batch::make(
     batch_id,
     std::move(output_data),
     telemetry::quent_data_batch_probe::create(batch_telemetry(), batch_id));
 
   return std::make_unique<pipelineable_operator_data>(
-    std::vector<std::shared_ptr<cucascade::data_batch>>{std::move(output_batch)});
+    std::vector<std::shared_ptr<sirius::accel::data_batch>>{std::move(output_batch)});
 }
 
 std::optional<task_creation_hint> sirius_physical_ungrouped_aggregate_merge::get_next_task_hint()
@@ -885,7 +878,7 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate_merge::get_ne
       _input_handed_out.load(std::memory_order_acquire) || !is_source_pipeline_finished()) {
     return nullptr;
   }
-  std::vector<std::shared_ptr<cucascade::data_batch>> batches;
+  std::vector<std::shared_ptr<sirius::accel::data_batch>> batches;
   for (auto const& [name, port] : ports) {
     if (!port->repo) { continue; }
     while (auto batch = port->repo->pop_next_data_batch()) {

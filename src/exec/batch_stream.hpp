@@ -16,7 +16,7 @@
 
 #pragma once
 
-#include <cucascade/data/data_repository.hpp>
+#include "accel/data_repository.hpp"
 
 #include <condition_variable>
 #include <cstdint>
@@ -45,7 +45,7 @@ class batch_stream {
   /// @param repo The queue. Must not be null.
   /// @param expected Senders that must `close()` before EOS. Empty → terminal from construction.
   /// @throws sirius::invalid_input_exception when `repo` is null.
-  batch_stream(std::shared_ptr<cucascade::shared_data_repository> repo,
+  batch_stream(std::shared_ptr<sirius::accel::data_repository> repo,
                std::set<sender_id_t> expected);
 
   batch_stream(const batch_stream&)            = delete;
@@ -58,7 +58,7 @@ class batch_stream {
   // -----------------------------------------------------------------------
 
   /// Push into the repository then fire on_data (S1). @return false if terminal.
-  [[nodiscard]] bool push(std::shared_ptr<cucascade::data_batch> batch);
+  [[nodiscard]] bool push(std::shared_ptr<sirius::accel::data_batch> batch);
 
   /// Sender-set EOS: idempotent per sender; terminal when all expected closed.
   /// @throws sirius::invalid_input_exception when `sender` is not in the expected set.
@@ -74,7 +74,7 @@ class batch_stream {
   // -----------------------------------------------------------------------
 
   /// Next batch, or nullptr. @throws pending error before popping (S4); error is never cleared.
-  std::shared_ptr<cucascade::data_batch> try_pull();
+  std::shared_ptr<sirius::accel::data_batch> try_pull();
 
   /// Queued data / pending error (P4) beat EOS.
   [[nodiscard]] availability classify() const;
@@ -109,7 +109,7 @@ class batch_stream {
 
   [[nodiscard]] bool sender_closed(sender_id_t sender) const;
 
-  [[nodiscard]] const std::shared_ptr<cucascade::shared_data_repository>& repository() const
+  [[nodiscard]] const std::shared_ptr<sirius::accel::data_repository>& repository() const
   {
     return _repo;
   }
@@ -117,7 +117,7 @@ class batch_stream {
  private:
   mutable std::mutex _mutex;
   std::condition_variable _cv;
-  std::shared_ptr<cucascade::shared_data_repository> _repo;
+  std::shared_ptr<sirius::accel::data_repository> _repo;
   const std::set<sender_id_t> _expected;
   /// A set, not a counter: two closes from sender 0 must not stand in for senders {0, 1}.
   std::set<sender_id_t> _closed;
