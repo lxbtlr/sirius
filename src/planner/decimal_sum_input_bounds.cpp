@@ -19,7 +19,7 @@
 #include "expression/aggregate_id.hpp"
 #include "helper/type_conversions.hpp"
 #include "log/logging.hpp"
-#include "op/aggregate/aggregate_op_util.hpp"
+#include "op/aggregate/aggregate_plan.hpp"
 #include "planner/scan_column_origin.hpp"
 
 #include <duckdb/common/types/hugeint.hpp>

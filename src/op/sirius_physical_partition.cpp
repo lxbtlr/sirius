@@ -25,7 +25,6 @@
 #include "pipeline/sirius_meta_pipeline.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "sirius_context.hpp"
-#include "telemetry/nvtx.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -125,7 +124,6 @@ MemoryBarrierType sirius_physical_partition::input_barrier_for(
 
 std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator_data& input_data)
 {
-  nvtx_scoped_range nvtx_range{"sirius_physical_partition::execute"};
   auto& input               = dynamic_cast<const pipelineable_operator_data&>(input_data);
   const auto& input_batches = input.get_read_only_batches();
   if (input_batches.size() != 1) {
@@ -239,7 +237,6 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator
 
 void sirius_physical_partition::sink(operator_data const& input_data)
 {
-  nvtx_scoped_range nvtx_range{"sirius_physical_partition::sink"};
   auto const& output = dynamic_cast<routed_operator_data const&>(input_data);
   auto const routing = layout();
   if (!routing) { throw std::logic_error("partition sink has no layout"); }

@@ -1,6 +1,7 @@
 target_sources(
   sirius_objects
   PRIVATE
+          aggregate/aggregate_plan.cpp
           partition/partition_exchange.cpp
           partition/consumer_partition_policy.cpp
           result/host_table_chunk_reader.cpp
@@ -11,7 +12,6 @@ target_sources(
           sirius_physical_cte.cpp
           sirius_physical_empty_result.cpp
           sirius_physical_filter.cpp
-          sirius_physical_gpu_values.cpp
           sirius_physical_grouped_aggregate.cpp
           sirius_physical_grouped_aggregate_merge.cpp
           plan_snapshot.cpp

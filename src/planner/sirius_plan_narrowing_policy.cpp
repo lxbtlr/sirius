@@ -18,7 +18,7 @@
 #include "expression/ast/constant_range.hpp"
 #include "expression/ast/node.hpp"
 #include "expression/ast/utils.hpp"
-#include "op/aggregate/aggregate_op_util.hpp"
+#include "op/aggregate/aggregate_plan.hpp"
 #include "op/sirius_physical_dense_count_join.hpp"
 #include "op/sirius_physical_filter.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"
@@ -486,20 +486,20 @@ carried_columns analyze_subtree(sirius::op::sirius_physical_operator& op, policy
           inputs[child_idx]                                     = std::nullopt;
         }
       };
-      for (std::size_t i = 0; i < aggregate.cudf_aggregates.size(); ++i) {
-        if (aggregate.cudf_aggregates[i] == cudf::aggregation::Kind::COUNT_ALL ||
-            aggregate.cudf_aggregates[i] == cudf::aggregation::Kind::COUNT_VALID) {
+      for (std::size_t i = 0; i < aggregate.aggregate_kinds.size(); ++i) {
+        if (aggregate.aggregate_kinds[i] == aggregate_kind::COUNT_ALL ||
+            aggregate.aggregate_kinds[i] == aggregate_kind::COUNT_VALID) {
           continue;
         }
-        if (i < aggregate.cudf_aggregate_struct_col_indices.size() &&
-            !aggregate.cudf_aggregate_struct_col_indices[i].empty()) {
-          for (auto const struct_idx : aggregate.cudf_aggregate_struct_col_indices[i]) {
+        if (i < aggregate.aggregate_struct_col_indices.size() &&
+            !aggregate.aggregate_struct_col_indices[i].empty()) {
+          for (auto const struct_idx : aggregate.aggregate_struct_col_indices[i]) {
             if (struct_idx >= 0) { mark_aggregate_input(static_cast<std::size_t>(struct_idx)); }
           }
           continue;
         }
-        if (i < aggregate.cudf_aggregate_idx.size() && aggregate.cudf_aggregate_idx[i] >= 0) {
-          mark_aggregate_input(static_cast<std::size_t>(aggregate.cudf_aggregate_idx[i]));
+        if (i < aggregate.aggregate_input_idx.size() && aggregate.aggregate_input_idx[i] >= 0) {
+          mark_aggregate_input(static_cast<std::size_t>(aggregate.aggregate_input_idx[i]));
         }
       }
 

@@ -16,19 +16,17 @@
 
 #pragma once
 
-#include "log/logging.hpp"
-
-#include <cuda/stream>
-
-#include "accel/representations.hpp"
 #include "accel/data_batch.hpp"
 #include "accel/memory_space.hpp"
-#include <data/data_batch_utils.hpp>
-#include <data/sirius_converter_registry.hpp>
+#include "accel/representations.hpp"
+#include "data/data_batch_utils.hpp"
+#include "data/sirius_converter_registry.hpp"
+#include "log/logging.hpp"
 
 #include <memory>
 #include <optional>
 #include <tuple>
+#include <variant>
 
 namespace sirius {
 namespace pipeline {
@@ -66,7 +64,7 @@ using lock_and_prepare_batch_result = std::variant<lock_to_existing_batch, lock_
  *   converted in-place, freeing the spilled copy — intentional move semantics for the common
  *   single-consumer case. The returned accessor references the same batch. If a concurrent
  *   consumer converted the batch during the (non-atomic) lock upgrade, the state observed under
- *   the exclusive lock is re-dispatched: same space -> wait for its writer; a different GPU ->
+ *   the exclusive lock is re-dispatched: same space -> use it as is; a different device ->
  * clone (a GPU-resident batch is never moved cross-device); still host/disk -> move as planned.
  *
  * @param batch                   The batch to lock/prepare.
@@ -74,35 +72,13 @@ using lock_and_prepare_batch_result = std::variant<lock_to_existing_batch, lock_
  *                                space.
  * @return A read_only_data_batch holding the shared lock (on the clone for cross-GPU inputs),
  *         or std::nullopt on failure.
- * @throws rmm::out_of_memory  If a GPU memory allocation fails during the conversion or clone.
+ * @throws accel::out_of_memory  If a device memory allocation fails during the conversion or clone.
  */
 inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
   const std::shared_ptr<sirius::accel::data_batch>& batch,
   const sirius::accel::memory_space* requested_memory_space)
 {
   if (!batch) { return std::nullopt; }
-
-  auto const wait_for_gpu_writer = [stream](const sirius::accel::idata_representation* data) {
-    if (auto const* gpu = dynamic_cast<const sirius::accel::device_data_representation*>(data)) {
-      gpu->wait_for_writer();
-    }
-  };
-
-  // Rebind deallocation to the consumer stream so the buffers return to its free list.
-  // Try the exclusive lock without blocking on other readers. If the lock is unavailable,
-  // skip the rebind and still order the read below. Rebind only within the target GPU space.
-  // The mismatch path allocates new buffers on the consumer stream.
-  if (std::optional<sirius::accel::mutable_data_batch> mut = batch->try_to_mutable()) {
-    const auto* current_space = mut->get_memory_space();
-    const auto* rebind_target =
-      requested_memory_space != nullptr ? requested_memory_space : current_space;
-    if (current_space != nullptr && rebind_target != nullptr &&
-        current_space->get_id() == rebind_target->get_id() &&
-        rebind_target->get_tier() == sirius::accel::tier::DEVICE) {
-      wait_for_gpu_writer(mut->get_data());
-      mut->rebind_stream();
-    }
-  }
 
   // Acquire a read-only lock
   sirius::accel::read_only_data_batch read_accessor = batch->to_read_only();
@@ -112,11 +88,8 @@ inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
     requested_memory_space != nullptr ? requested_memory_space : read_accessor.get_memory_space();
   if (target_space == nullptr) { return std::nullopt; }
 
-  // Order the representation protected by this lease. Rebinding can be skipped, and the batch
-  // can change between releasing the exclusive lock and acquiring this shared lock.
   if (read_accessor.get_memory_space() != nullptr &&
       read_accessor.get_memory_space()->get_id() == target_space->get_id()) {
-    wait_for_gpu_writer(read_accessor.get_data());
     return lock_to_existing_batch{.ro_lock = std::move(read_accessor)};
   }
 
@@ -126,15 +99,8 @@ inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
   switch (target_space->get_tier()) {
     case sirius::accel::tier::DEVICE: {
       if (read_accessor.get_current_tier() == sirius::accel::tier::DEVICE) {
-        // Cross-GPU: clone into the target space under the shared lock. The source is never
-        // exclusively locked or mutated. clone_to routes through convert_gpu_to_gpu, which waits
-        // on the source's writer event and synchronizes its copy stream before returning, so
-        // holding read_accessor across the call is sufficient ordering and the copy is complete
-        // when it returns. No normalize_gpu_list_offsets here: that fixup only reverses the
-        // INT64 offsets promotion of host->GPU reconstruction, and a GPU->GPU copy preserves the
-        // source's column types (a GPU-resident source is already normalized — the same-space
-        // fast path above depends on that invariant).
-        // TODO(dhruv9vats): attach a DataBatch probe so compute IDs resolve to a traced clone.
+        // Cross-device: clone into the target space under the shared lock. The source is never
+        // exclusively locked or mutated.
         auto clone = read_accessor.clone_to<sirius::accel::device_data_representation>(
           registry, get_next_batch_id(), target_space);
         return lock_to_new_batch{
@@ -144,7 +110,7 @@ inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
         // read_accessor to the original batch dropped.
       }
 
-      // HOST/DISK -> GPU upgrade/readback: convert in place (move), freeing the spilled copy
+      // HOST/DISK -> device upgrade/readback: convert in place (move), freeing the spilled copy
       {
         std::ignore =
           sirius::accel::data_batch::to_idle(std::move(read_accessor));  // release the read lock
@@ -161,7 +127,6 @@ inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
           // (that would steal it from the device that just materialized it) — clone instead. The
           // clone happens under the exclusive lock we already hold; pinning the state here avoids
           // yet another non-atomic lock transition.
-          // TODO(dhruv9vats): attach a DataBatch probe so compute IDs resolve to a traced clone.
           auto clone = mut_accessor.clone_to<sirius::accel::device_data_representation>(
             registry, sirius::get_next_batch_id(), target_space);
           return lock_to_new_batch{
@@ -178,16 +143,14 @@ inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
         // exclusive mutable access dropped.
       }
 
-      auto ready = batch->to_read_only();
-      wait_for_gpu_writer(ready.get_data());
-      return lock_to_existing_batch{.ro_lock = std::move(ready)};
+      return lock_to_existing_batch{.ro_lock = batch->to_read_only()};
     }
     case sirius::accel::tier::HOST: {
       {
         // release the read lock to get mutable access
         std::ignore = sirius::accel::data_batch::to_idle(std::move(read_accessor));
         sirius::accel::mutable_data_batch mut_accessor = batch->to_mutable();
-        // Same non-atomic-upgrade race as the GPU arm: skip if already in the target space.
+        // Same non-atomic-upgrade race as the device arm: skip if already in the target space.
         if (mut_accessor.get_memory_space() == nullptr ||
             mut_accessor.get_memory_space()->get_id() != target_space->get_id()) {
           auto host_reservation =

@@ -28,7 +28,6 @@
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
 #include "pipeline/oom_reschedule_exception.hpp"
 #include "telemetry-bridge/gen/quent.hpp"
-#include "telemetry/nvtx.hpp"
 #include "telemetry/telemetry_context.hpp"
 
 #include <cudf/utilities/error.hpp>

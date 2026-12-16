@@ -17,11 +17,9 @@
 #include "op/sirius_physical_grouped_aggregate.hpp"
 
 #include "duckdb/common/assert.hpp"
-#include "op/aggregate/aggregate_op_util.hpp"
-#include "op/aggregate/gpu_aggregate_impl.hpp"
-#include "op/aggregate/wide_integer_sum.hpp"
+#include "accel/errors.hpp"
+#include "op/aggregate/aggregate_plan.hpp"
 #include "sirius_config.hpp"
-#include "telemetry/nvtx.hpp"
 
 #include <algorithm>
 #include <variant>
@@ -73,15 +71,15 @@ sirius_physical_grouped_aggregate::sirius_physical_grouped_aggregate(
   for (auto const& function : grouping_functions_p) {
     grouping_functions.emplace_back(function.begin(), function.end());
   }
-  auto cudf_defs                    = convert_duckdb_aggregates_to_cudf(groups_p, expressions);
-  group_idx                         = std::move(cudf_defs.group_idx);
-  cudf_aggregates                   = std::move(cudf_defs.cudf_aggregates);
-  cudf_aggregate_idx                = std::move(cudf_defs.cudf_aggregate_idx);
-  cudf_aggregate_struct_col_indices = std::move(cudf_defs.cudf_aggregate_struct_col_indices);
-  aggregate_slots                   = std::move(cudf_defs.aggregate_slots);
-  local_types                       = std::move(cudf_defs.local_types);
-  has_avg                           = cudf_defs.has_avg;
-  has_count_distinct                = cudf_defs.has_count_distinct;
+  auto defs                    = plan_aggregates(groups_p, expressions);
+  group_idx                    = std::move(defs.group_idx);
+  aggregate_kinds              = std::move(defs.aggregate_kinds);
+  aggregate_input_idx          = std::move(defs.aggregate_input_idx);
+  aggregate_struct_col_indices = std::move(defs.aggregate_struct_col_indices);
+  aggregate_slots              = std::move(defs.aggregate_slots);
+  local_types                  = std::move(defs.local_types);
+  has_avg                      = defs.has_avg;
+  has_count_distinct           = defs.has_count_distinct;
   // `create_plan(LogicalAggregate&)` refuses FIRST over several grouping sets or beside GROUPING().
   D_ASSERT(!(has_first() && has_grouping_sets()));
   // Grouping-set expansion inserts the set id and GROUPING() values before the partial
@@ -95,7 +93,7 @@ sirius_physical_grouped_aggregate::sirius_physical_grouped_aggregate(
                        this->types.begin() + groups_end);
   }
   // A bound belongs to the aggregate's SUM slot; AVG's COUNT_VALID slot (sum_idx + 1) needs none.
-  cudf_aggregate_input_max_abs.assign(cudf_aggregates.size(), std::nullopt);
+  aggregate_input_max_abs.assign(aggregate_kinds.size(), std::nullopt);
   auto const bounded_idx = [](aggregate_slot const& slot) -> std::optional<std::size_t> {
     if (auto const* plain = std::get_if<plain_slot>(&slot)) { return plain->partial_idx; }
     if (auto const* avg = std::get_if<avg_slot>(&slot)) { return avg->sum_idx; }
@@ -105,11 +103,10 @@ sirius_physical_grouped_aggregate::sirius_physical_grouped_aggregate(
   for (size_t i = 0; i < aggregate_slots.size() && i < aggregate_input_max_abs.size(); ++i) {
     auto const idx = bounded_idx(aggregate_slots[i]);
     if (aggregate_input_max_abs[i] && idx) {
-      cudf_aggregate_input_max_abs[*idx] = aggregate_input_max_abs[i];
+      aggregate_input_max_abs[*idx] = aggregate_input_max_abs[i];
     }
   }
-  cudf_aggregate_is_wide_integer_sum =
-    wide_integer_sum_mask(aggregate_slots, cudf_aggregates.size());
+  aggregate_is_wide_integer_sum = wide_integer_sum_mask(aggregate_slots, aggregate_kinds.size());
 }
 
 duckdb::vector<sirius::logical_type>
@@ -142,14 +139,14 @@ std::set<std::size_t> sirius_physical_grouped_aggregate::value_read_inputs() con
   auto const read = [&](int idx) {
     if (idx >= 0) { inputs.insert(static_cast<std::size_t>(idx)); }
   };
-  for (std::size_t i = 0; i < cudf_aggregates.size(); ++i) {
-    if (cudf_aggregates[i] == cudf::aggregation::Kind::COUNT_ALL ||
-        cudf_aggregates[i] == cudf::aggregation::Kind::COUNT_VALID) {
+  for (std::size_t i = 0; i < aggregate_kinds.size(); ++i) {
+    if (aggregate_kinds[i] == aggregate_kind::COUNT_ALL ||
+        aggregate_kinds[i] == aggregate_kind::COUNT_VALID) {
       continue;
     }
-    if (i < cudf_aggregate_idx.size()) { read(cudf_aggregate_idx[i]); }
-    if (i < cudf_aggregate_struct_col_indices.size()) {
-      for (auto const idx : cudf_aggregate_struct_col_indices[i]) {
+    if (i < aggregate_input_idx.size()) { read(aggregate_input_idx[i]); }
+    if (i < aggregate_struct_col_indices.size()) {
+      for (auto const idx : aggregate_struct_col_indices[i]) {
         read(idx);
       }
     }
@@ -160,85 +157,13 @@ std::set<std::size_t> sirius_physical_grouped_aggregate::value_read_inputs() con
   return inputs;
 }
 
-std::vector<std::optional<cudf::data_type>>
-sirius_physical_grouped_aggregate::wide_integer_sum_partial_types() const
-{
-  auto const layout = partial_layout();
-  if (types.size() != layout.num_columns()) { return {}; }
-  auto const alternate_partial = [](aggregate_slot const& slot) -> std::optional<std::size_t> {
-    if (auto const* plain = std::get_if<plain_slot>(&slot);
-        plain && (plain->is_wide_integer_sum || plain->returns_hugeint)) {
-      return plain->partial_idx;
-    }
-    if (auto const* avg = std::get_if<avg_slot>(&slot); avg && avg->is_wide_integer_sum) {
-      return avg->sum_idx;
-    }
-    return std::nullopt;
-  };
-  std::vector<std::optional<cudf::data_type>> alternates(types.size());
-  bool has_alternate = false;
-  for (auto const& slot : aggregate_slots) {
-    auto const partial = alternate_partial(slot);
-    if (!partial) { continue; }
-    auto const column  = layout.partial_column(*partial);
-    alternates[column] = sirius::require_cudf_type(types[column]) == wide_integer_sum_type()
-                           ? cudf::data_type{cudf::type_id::INT64}
-                           : wide_integer_sum_type();
-    has_alternate      = true;
-  }
-  if (!has_alternate) { return {}; }
-  return alternates;
-}
-
 std::unique_ptr<operator_data> sirius_physical_grouped_aggregate::execute(
   const operator_data& input_data)
 {
-  nvtx_scoped_range nvtx_range{"sirius_physical_grouped_aggregate::execute"};
-  auto& input               = dynamic_cast<const pipelineable_operator_data&>(input_data);
-  const auto& input_batches = input.get_read_only_batches();
-  std::vector<std::shared_ptr<::sirius::accel::data_batch>> results;
-  auto const carried = make_carried_block_layout(aggregate_slots);
-  for (auto const& input_batch : input_batches) {
-    auto* space = input_batch.get_memory_space();
-    if (!space) { continue; }
-    if (has_grouping_sets()) {
-      results.push_back(gpu_aggregate_impl::local_grouping_sets_aggregate(
-        input_batch,
-        group_idx,
-        cudf_aggregates,
-        cudf_aggregate_idx,
-        cudf_aggregate_struct_col_indices,
-        grouping_set_keys,
-        grouping_functions,
-        *space,
-        batch_telemetry(),
-        cudf_aggregate_input_max_abs,
-        cudf_aggregate_is_wide_integer_sum,
-        operator_options().enable_low_cardinality_groupby));
-      continue;
-    }
-    auto const last_groups     = _last_batch_groups.load(std::memory_order_relaxed);
-    bool const split_wide_sums = last_groups <= split_wide_sum_max_groups;
-    cudf::size_type num_groups = 0;
-    auto result                = gpu_aggregate_impl::local_grouped_aggregate(
-      input_batch,
-      group_idx,
-      cudf_aggregates,
-      cudf_aggregate_idx,
-      cudf_aggregate_struct_col_indices,
-      carried.inputs,
-      carried.order,
-      *space,
-      batch_telemetry(),
-      cudf_aggregate_input_max_abs,
-      cudf_aggregate_is_wide_integer_sum,
-      split_wide_sums,
-      &num_groups,
-      operator_options().enable_low_cardinality_groupby);
-    _last_batch_groups.store(num_groups, std::memory_order_relaxed);
-    results.push_back(std::move(result));
-  }
-  return std::make_unique<pipelineable_operator_data>(results);
+  auto& input = dynamic_cast<const pipelineable_operator_data&>(input_data);
+  if (input.get_data_batches().empty()) { return std::make_unique<pipelineable_operator_data>(); }
+  throw sirius::not_supported_on_device("sirius_physical_grouped_aggregate::execute");
 }
+
 }  // namespace op
 }  // namespace sirius

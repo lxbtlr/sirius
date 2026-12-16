@@ -4,13 +4,10 @@
 #include "config/block.hpp"
 #include "config/node.hpp"
 #include "config/option.hpp"
-#include "config/options/compression.hpp"
 #include "config/options/executor.hpp"
 #include "config/options/memory.hpp"
 #include "config/options/operator.hpp"
-#include "config/options/output.hpp"
 #include "config/options/space.hpp"
-#include "config/options/telemetry.hpp"
 #include "config/options/topology.hpp"
 #include "config/validators.hpp"
 
@@ -30,6 +27,15 @@ inline constexpr std::string_view user_config_root = "sirius";
  * configuration the engine runs with.
  */
 struct user_config : block_base<user_config> {
+  config_option<std::string> device_backend =
+    option<std::string>("device_backend")
+      .validate([](const std::string& name) -> parse_status {
+        if (name == "none" || name == "emulated" || name == "upmem") { return {}; }
+        return parse_status::failure("must be one of none, emulated, upmem");
+      })
+      .fallback(std::string("none"))
+      .describe("the accelerator devices Sirius runs pipelines on")
+      .build();
   topology_options topology;
   memory_options memory;
   config_option<int> max_concurrent_queries = option<int>("max_concurrent_queries")
@@ -38,11 +44,8 @@ struct user_config : block_base<user_config> {
                                                 .describe("queries that may execute at once")
                                                 .build();
   executor_options executor;
-  telemetry_options telemetry;
-  compression_options compression;
   space_options space;
   operator_options operator_params;
-  output_options output;
   /// The launch scripts read sirius.distributed (scripts/sirius_distributed_config.py); Sirius
   /// keeps it as written.
   config_option<node> distributed = option<node>("distributed")
@@ -57,15 +60,13 @@ struct user_config : block_base<user_config> {
 
   auto fields()
   {
-    return field_list(sub("topology", topology),
+    return field_list(device_backend,
+                      sub("topology", topology),
                       sub("memory", memory),
                       max_concurrent_queries,
                       sub("executor", executor),
-                      sub("telemetry", telemetry),
-                      sub("compression", compression),
                       sub("space", space),
                       sub("operator_params", operator_params),
-                      sub("output", output),
                       distributed);
   }
 

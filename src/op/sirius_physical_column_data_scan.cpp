@@ -19,7 +19,6 @@
 #include "pipeline/sirius_meta_pipeline.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "sirius/exception.hpp"
-#include "telemetry/nvtx.hpp"
 
 namespace sirius {
 namespace op {
@@ -92,7 +91,6 @@ void sirius_physical_column_data_scan::build_pipelines(
 std::unique_ptr<operator_data> sirius_physical_column_data_scan::execute(
   const operator_data& input_data)
 {
-  nvtx_scoped_range nvtx_range{"sirius_physical_column_data_scan::execute"};
   return std::make_unique<pipelineable_operator_data>(
     dynamic_cast<const pipelineable_operator_data&>(input_data).get_data_batches(),
     dynamic_cast<const pipelineable_operator_data&>(input_data).get_position());

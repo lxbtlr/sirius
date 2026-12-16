@@ -24,7 +24,6 @@
 #include <duckdb/common/types/value.hpp>
 
 #include <string>
-#include <vector>
 
 using sirius::accel::host_table;
 
@@ -69,7 +68,8 @@ void check_rows(duckdb::DataChunk& chunk, int first_row, bool with_nulls)
     auto const type = chunk.data[col].GetType();
     for (duckdb::idx_t i = 0; i < chunk.size(); ++i) {
       INFO(type.ToString() << " row " << first_row + static_cast<int>(i));
-      CHECK(chunk.GetValue(col, i) == sample(type, first_row + static_cast<int>(i), with_nulls));
+      CHECK(Value::NotDistinctFrom(chunk.GetValue(col, i),
+                                   sample(type, first_row + static_cast<int>(i), with_nulls)));
     }
   }
 }
@@ -78,7 +78,8 @@ void check_rows(duckdb::DataChunk& chunk, int first_row, bool with_nulls)
 
 TEST_CASE("host_table round-trips DuckDB chunks", "[accel][host_table]")
 {
-  auto const type = GENERATE(LogicalType::BOOLEAN,
+  auto const type = GENERATE(as<LogicalType>{},
+                             LogicalType::BOOLEAN,
                              LogicalType::INTEGER,
                              LogicalType::BIGINT,
                              LogicalType::DOUBLE,
@@ -88,7 +89,7 @@ TEST_CASE("host_table round-trips DuckDB chunks", "[accel][host_table]")
   auto const with_nulls = GENERATE(false, true);
   INFO(type.ToString() << (with_nulls ? " with NULLs" : " without NULLs"));
 
-  std::vector<LogicalType> const types{type, LogicalType::INTEGER};
+  duckdb::vector<LogicalType> const types{type, LogicalType::INTEGER};
   duckdb::DataChunk chunk;
   chunk.Initialize(duckdb::Allocator::DefaultAllocator(), types);
 
@@ -120,7 +121,7 @@ TEST_CASE("host_table round-trips DuckDB chunks", "[accel][host_table]")
 
 TEST_CASE("host_table round-trips a ColumnDataCollection", "[accel][host_table]")
 {
-  std::vector<LogicalType> const types{LogicalType::VARCHAR, LogicalType::DECIMAL(15, 2)};
+  duckdb::vector<LogicalType> const types{LogicalType::VARCHAR, LogicalType::DECIMAL(15, 2)};
   duckdb::ColumnDataCollection input(duckdb::Allocator::DefaultAllocator(), types);
   duckdb::DataChunk chunk;
   chunk.Initialize(duckdb::Allocator::DefaultAllocator(), types);

@@ -39,7 +39,6 @@
 #include "sirius_config.hpp"
 #include "sirius_context.hpp"
 #include "telemetry-bridge/gen/quent.hpp"
-#include "telemetry/nvtx.hpp"
 
 #ifdef SIRIUS_WITH_MELD_UNITS
 #include "meld/meld_units_pass.hpp"
@@ -248,7 +247,6 @@ void sirius_engine::initialize(duckdb::unique_ptr<op::sirius_physical_operator> 
 
 void sirius_engine::execute()
 {
-  nvtx_scoped_range nvtx_range{"sirius::query"};
   query_handle_.executing();
 
   // Quent mints its own UUID for the query and its Init struct takes no caller-supplied id, so

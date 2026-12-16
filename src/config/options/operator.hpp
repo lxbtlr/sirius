@@ -69,37 +69,6 @@ struct operator_options : block_base<operator_options> {
       .fallback(defaults().late_materialization_min_value_compressed)
       .describe("minimum deferred bytes per row for compressed origins")
       .build();
-  config_option<bool> fused_scan_diagnostics =
-    option<bool>("fused_scan_diagnostics")
-      .fallback(defaults().fused_scan.diagnostics)
-      .describe("verbose fused-scan decision traces and decoder diagnostics")
-      .build();
-  config_option<double> fused_scan_max_selectivity =
-    option<double>("fused_scan_max_selectivity")
-      .validate(positive_finite{})
-      .fallback(defaults().fused_scan.max_selectivity)
-      .describe("surviving-row share limit for fused-scan compaction")
-      .build();
-  config_option<double> fused_scan_full_route_max_selectivity =
-    option<double>("fused_scan_full_route_max_selectivity")
-      .validate(positive_finite{})
-      .fallback(defaults().fused_scan.full_route_max_selectivity)
-      .describe("surviving-row share limit for full-width fused decoding")
-      .build();
-  config_option<double> fused_scan_index_walk_max_selectivity =
-    option<double>("fused_scan_index_walk_max_selectivity")
-      .validate(positive_finite{})
-      .fallback(defaults().fused_scan.index_walk_max_selectivity)
-      .describe("surviving-row share limit for the survivor-index walk")
-      .build();
-  config_option<std::size_t> fused_scan_max_membership_sources =
-    option<std::size_t>("fused_scan_max_membership_sources")
-      .validate(
-        at_most<std::size_t>{static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())})
-      .fallback(defaults().fused_scan.max_membership_sources)
-      .describe("join-filter probes carried by one fused decode")
-      .build();
-
   // -- batch and partition sizes. Unset sizes derive from the GPU memory when the configuration
   // is resolved (max_build_hash_table_bytes from hash_partition_bytes).
   config_option<ubytes> scan_task_batch_size =
@@ -328,12 +297,6 @@ struct operator_options : block_base<operator_options> {
       .fallback(defaults().enable_runtime_size_estimation)
       .describe("size group-by partitions from projected input")
       .build();
-  /// Read once at startup.
-  config_option<bool> use_hw_decompression =
-    option<bool>("use_hw_decompression")
-      .fallback(defaults().use_hw_decompression)
-      .describe("hardware decompression for compressed Parquet scans")
-      .build();
 
   auto fields()
   {
@@ -354,11 +317,6 @@ struct operator_options : block_base<operator_options> {
       late_materialization_min_value_x_boundaries,
       late_materialization_count_defer,
       late_materialization_min_value_compressed,
-      fused_scan_diagnostics,
-      fused_scan_max_selectivity,
-      fused_scan_full_route_max_selectivity,
-      fused_scan_index_walk_max_selectivity,
-      fused_scan_max_membership_sources,
       scan_task_batch_size,
       max_sort_partition_bytes,
       max_sort_partition_memory_fraction,
@@ -398,8 +356,7 @@ struct operator_options : block_base<operator_options> {
       parquet_footer_statistics_max_local_reads,
       admission_bytes_per_gpu,
       avg_variable_column_bytes,
-      enable_runtime_size_estimation,
-      use_hw_decompression);
+      enable_runtime_size_estimation);
   }
 };
 

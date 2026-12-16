@@ -19,7 +19,6 @@
 #include "exec/leased_callable.hpp"
 #include "log/logging.hpp"
 #include "memory/topology_index.hpp"
-#include "op/scan/sirius_gpu_scan_operator_data.hpp"
 #include "pipeline/gpu_pipeline_task.hpp"
 #include "pipeline/task_scheduler.hpp"
 #include "pipeline/task_submission.hpp"
@@ -105,17 +104,13 @@ std::shared_ptr<task_creator::query_task_global_state> task_creator::get_query_t
   return it == _query_task_global_states.end() ? nullptr : it->second;
 }
 
-void task_creator::register_query(
-  sirius::query_id_t query_id,
-  std::shared_ptr<const telemetry::telemetry_context> telemetry_context)
+void task_creator::register_query(sirius::query_id_t query_id)
 {
-  if (!telemetry_context) { throw std::invalid_argument("Query telemetry context must be valid"); }
   std::lock_guard<std::mutex> lock(_global_state_mutex);
   // The window begins before the plan exists, so this is where the query's entry is created;
   // prepare_for_query then fills in the pipeline global states.
   auto& state = _query_task_global_states[query_id];
   if (!state) { state = std::make_shared<query_task_global_state>(); }
-  state->telemetry_context = std::move(telemetry_context);
 }
 
 void task_creator::set_task_scheduler(sirius::pipeline::task_scheduler& task_scheduler)
@@ -163,8 +158,8 @@ void task_creator::prepare_for_query(const sirius::planner::query& query,
       continue;
     }
     size_t operator_id = source_operator->get_operator_id();
-    auto gs            = std::make_shared<pipeline::gpu_pipeline_task_global_state>(
-      pipeline, state->telemetry_context, host_staging_space);
+    auto gs =
+      std::make_shared<pipeline::gpu_pipeline_task_global_state>(pipeline, host_staging_space);
     gs->set_completion_handler(handler);
     if (auto it = pipeline_priorities.find(pipeline.get()); it != pipeline_priorities.end()) {
       gs->set_priority(it->second);
@@ -522,14 +517,6 @@ void task_creator::report_fatal_error(sirius::query_id_t query_id, std::exceptio
   report_fatal_error(state ? state->completion_handler : nullptr, std::move(error));
 }
 
-void task_creator::report_fatal_error(sirius::query_id_t query_id,
-                                      scan_manager::preparation_failure const& error)
-{
-  auto state = get_query_task_global_state(query_id);
-  // Report-only, just like the exception overload. The query thread owns stop/drain.
-  if (state && state->completion_handler) state->completion_handler->report_error(error);
-}
-
 void task_creator::schedule_lookahead(std::optional<int> device_id_hint)
 {
   if (_config.strategy != request_type::lookahead) { return; }
@@ -662,12 +649,6 @@ void task_creator::manager_loop()
       }
       node = next.op;
 
-      // Keep the physical-input failure fixture's published batch until its held footer fails.
-      if (auto completion = query_state->completion_handler;
-          completion && completion->injections && completion->injections->hold_published_batch &&
-          dynamic_cast<op::scan::sirius_gpu_scan_operator*>(node) == nullptr) {
-        continue;
-      }
       // Keep the request claim through destruction of every worker capture.
       auto completion = query_state->completion_handler;
       auto work       = std::move(request->work);
@@ -729,11 +710,9 @@ void task_creator::manager_loop()
               // ownership without relocating the object.
               {
                 std::optional<int> preferred_device_id;
-                // Operating-data preference (highest priority): the scan manager
-                // round-robins fresh-read scan splits across the available GPUs and
-                // stamps the chosen device onto the split's operating data. Honor it
-                // first so each split's task lands on its assigned GPU; the locality
-                // heuristics below only run when no upstream preference was set.
+                // Operating-data preference (highest priority): an upstream stage may
+                // stamp the chosen device onto the operating data. Honor it first; the
+                // locality heuristics below only run when no upstream preference was set.
                 // Partition inputs already carry the exchange's explicit GPU placement.
                 if (local_state->_input_data) {
                   preferred_device_id = local_state->_input_data->get_preferred_device_id();
@@ -784,53 +763,6 @@ void task_creator::manager_loop()
                     gpu_bytes.size(),
                     host_bytes.size(),
                     preferred_device_id.value_or(-1));
-                }
-                // Cached-scan locality: a resident scan_operator_input is
-                // NOT a pipelineable_operator_data (see
-                // sirius_gpu_scan_operator_data.hpp), so the data-locality block
-                // above skipped it wholesale. Without this branch, every
-                // pinned-table scan task gets dispatched round-robin by the
-                // scheduler and triggers a peer DMA or host staging when the
-                // consumer GPU differs from the chunk's home GPU. The pinned
-                // chunk's GPU residency is preserved on the batch
-                // (the cached provider pins each chunk_memory_space
-                // into the gpu_table_representation), so we just read it here.
-                if (!preferred_device_id.has_value()) {
-                  if (auto* cached = dynamic_cast<op::scan::scan_operator_input*>(
-                        local_state->_input_data.get())) {
-                    if (cached->is_resident()) {
-                      auto ro     = cached->get_cached_batch()->to_read_only();
-                      auto* space = ro.get_memory_space();
-                      if (space) {
-                        if (space->get_tier() == sirius::accel::tier::DEVICE) {
-                          // The chunk's own GPU, or the next admitted GPU in rotation
-                          // when the query was not admitted to it.
-                          preferred_device_id = _resident_placement.gpu_for_home(
-                            space->get_device_id(), query_state->active_gpu_ids);
-                        } else if (space->get_tier() == sirius::accel::tier::HOST &&
-                                   _topology_index) {
-                          // tier='host' pinned chunks carry a NUMA-local host
-                          // memory_space; map back through the topology index to
-                          // pick a GPU on the same NUMA. The host space's device id
-                          // is the NUMA key verbatim (-1 = "unknown"), matching the
-                          // pipelineable locality block above. Only the query's admitted
-                          // GPUs are walked: a chunk sent to an excluded GPU would be moved by
-                          // the clamp below onto a GPU that already has its own chunk. With no
-                          // admitted GPU on that NUMA node the chunk gets no preference here.
-                          auto const host  = space->get_device_id();
-                          auto const local = sirius::memory::admitted_local_gpus(
-                            _topology_index->devices_of(host), query_state->active_gpu_ids);
-                          preferred_device_id = _numa_affinity.next_gpu(host, local);
-                        }
-                        SIRIUS_LOG_DEBUG(
-                          "Task Creator: cached-scan locality tier={} device_id={} "
-                          "preferred_device={}",
-                          static_cast<int>(space->get_tier()),
-                          space->get_device_id(),
-                          preferred_device_id.value_or(-1));
-                      }
-                    }
-                  }
                 }
                 // Confine the task to the admitted subset. The picks above already choose among
                 // the admitted GPUs, so this is a backstop for a preference that still names an

@@ -18,7 +18,6 @@
 
 #include "data/data_batch_utils.hpp"
 #include "sirius/exception.hpp"
-#include "telemetry/nvtx.hpp"
 
 #include <cudf/copying.hpp>
 
@@ -52,7 +51,6 @@ std::string sirius_physical_replicate::params_to_string() const
 
 std::unique_ptr<operator_data> sirius_physical_replicate::execute(const operator_data& input_data)
 {
-  nvtx_scoped_range nvtx_range{"sirius_physical_replicate::execute"};
   auto const& input         = dynamic_cast<const pipelineable_operator_data&>(input_data);
   auto const& input_batches = input.get_read_only_batches();
 

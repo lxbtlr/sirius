@@ -22,9 +22,9 @@
 #include "pipeline/sirius_meta_pipeline.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "sirius/exception.hpp"
-#include "telemetry/data_batch_probe.hpp"
 
 #include "accel/data_batch.hpp"
+#include "accel/errors.hpp"
 
 #include <algorithm>
 #include <memory>
@@ -207,7 +207,7 @@ void pipelineable_operator_data::prepare_for_processing(
           batch->get_batch_id(),
           static_cast<int>(batch->get_state()));
       }
-    } catch (const rmm::out_of_memory&) {
+    } catch (const sirius::accel::out_of_memory&) {
       SIRIUS_LOG_ERROR(
         "pipelineable_operator_data: OOM at batch {} preparing for processing, state: {}",
         batch->get_batch_id(),
@@ -453,7 +453,6 @@ void sirius_physical_operator::push_data_batch_at_position(
 
 void sirius_physical_operator::add_next_port_after_sink(next_port_info port_info)
 {
-  port_info.pseudo_sink_port_uuid = quent::now_v7();
   next_port_after_sink.push_back(port_info);
 }
 
@@ -567,33 +566,10 @@ void sirius_physical_operator::set_pipeline(std::shared_ptr<pipeline::sirius_pip
   _pipeline = std::move(pipeline);
 }
 
-expression_query_policy sirius_physical_operator::expression_policy() const noexcept
-{
-  return _pipeline ? _pipeline->get_operator_params().expression_policy()
-                   : expression_query_policy{};
-}
-
 const sirius::operator_params& sirius_physical_operator::operator_options() const noexcept
 {
   static const sirius::operator_params defaults;
   return _pipeline ? _pipeline->get_operator_params() : defaults;
-}
-
-bool sirius_physical_operator::like_swar_fastpath_enabled() const noexcept
-{
-  return _pipeline != nullptr && _pipeline->get_operator_params().like_swar_fastpath;
-}
-
-std::shared_ptr<expression_query_caches const> sirius_physical_operator::expression_caches()
-  const noexcept
-{
-  return _pipeline != nullptr ? _pipeline->get_expression_query_caches() : nullptr;
-}
-
-telemetry::batch_telemetry_info sirius_physical_operator::batch_telemetry() const
-{
-  if (not _pipeline) { return {nullptr, quent::Uuid{}}; }
-  return {_pipeline->get_telemetry_context(), _pipeline->pipeline_uuid()};
 }
 
 // implement get_all_ports

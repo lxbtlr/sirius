@@ -32,7 +32,6 @@
 #include "scan_manager/host_pin_placement.hpp"
 #include "scan_manager/pinned_chunk_stats.hpp"
 #include "scan_manager/round_robin_strategy.hpp"
-#include "telemetry/nvtx.hpp"
 
 #include <cudf/table/table.hpp>
 
@@ -382,7 +381,7 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
     }
     if (exact_retaining) {
       if (exact_rows + static_cast<std::size_t>(tbl->num_rows()) >
-          static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max())) {
+          static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
         abandon_exact("the pin has more rows than a cuDF column holds");
       } else if (static_cast<std::size_t>(tbl->num_columns()) !=
                  options.probe_unique_columns.size()) {
@@ -674,7 +673,6 @@ bool compress_and_stage_batch(cudf::table const& tbl,
                               std::string_view log_tag,
                               StageFn&& stage)
 {
-  nvtx_scoped_range nvtx_range{"sirius::pin::compress_and_stage"};
   if (tbl.num_columns() == 0) { return false; }
   // Total device footprint of the batch (includes string chars/offsets and null
   // masks), so string columns count toward the threshold.

@@ -88,7 +88,7 @@ void bind_partition_inputs(sirius_physical_hash_join& join,
                  in.resident_bytes.value_or(in.total_bytes) < join.max_build_probe_resident_bytes &&
                  in.measured_rows &&
                  *in.measured_rows <=
-                   static_cast<uint64_t>(std::numeric_limits<cudf::size_type>::max())) {
+                   static_cast<uint64_t>(std::numeric_limits<std::int32_t>::max())) {
         if (build_concat) { build_concat->set_concat_all(true); }
         build_arrives_whole = build_concat != nullptr;
       }

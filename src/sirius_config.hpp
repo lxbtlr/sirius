@@ -16,20 +16,12 @@
 
 #pragma once
 
-#include "compression/simpatico_codegen/src/codegen/selection/decompression_pushdown_policy.hpp"
+#include "accel/accel_memory_config.hpp"
+#include "accel/device_backend.hpp"
 #include "config.hpp"
 #include "creator/config.hpp"
-#include "exchange/host_staging.hpp"
 #include "exec/config.hpp"
-#include "expression_evaluator/query_policy.hpp"
 #include "memory/size_arithmetic.hpp"
-#include "op/dynamic_filter/config.hpp"
-#include "output/parquet_spec.hpp"
-#include "scan_manager/config.hpp"
-
-#include "accel/accel_memory_config.hpp"
-#include <cucascade/memory/net_topology.hpp>
-#include <cucascade/memory/topology_discovery.hpp>
 
 #include <cmath>
 #include <cstdint>
@@ -200,24 +192,13 @@ struct operator_params {
   std::int64_t late_materialization_min_value_x_boundaries = 128;
   bool late_materialization_count_defer                    = false;
   std::int64_t late_materialization_min_value_compressed   = 1;
-  codegen::fused_scan_policy fused_scan;
 
   /// Construct defaults with a shared batch size and 8x BUILD_PROBE budgets.
   static operator_params with_batch_size(uint64_t batch_size);
 
   /// Engine-owned query policy. The user-facing setting defaults to enabled, but an unwired
   /// execution context stays fail-closed until the engine snapshots the connection value.
-  bool like_swar_fastpath                           = false;
-  expression_evaluator_strategy expression_strategy = expression_query_policy{}.strategy;
-  bool enable_regex_jit                             = expression_query_policy{}.regex_jit;
-  bool nvrtc_jit_fuse_multiply_add = expression_query_policy{}.nvrtc_jit_fuse_multiply_add;
-
-  [[nodiscard]] expression_query_policy expression_policy() const noexcept
-  {
-    return {.strategy                    = expression_strategy,
-            .regex_jit                   = enable_regex_jit,
-            .nvrtc_jit_fuse_multiply_add = nvrtc_jit_fuse_multiply_add};
-  }
+  bool like_swar_fastpath = false;
 
   /// Target batch size (bytes) for DuckDB scan tasks.
   uint64_t scan_task_batch_size = config::DEFAULT_SCAN_TASK_BATCH_SIZE;
@@ -295,12 +276,6 @@ struct operator_params {
   std::vector<std::string> exchange_peers;
   /// This process's position among exchange_peers.
   uint32_t exchange_worker = 0;
-  /// Distributed execution: "auto", "always", "never" or "remote" host-stage the exchange's writes
-  /// to peers (sirius::exchange::host_staging).
-  exchange::host_staging exchange_host_staging = exchange::host_staging::automatic;
-  /// Distributed execution: "auto", "require" or "off" put the exchange's rings in fabric memory,
-  /// so that GPUs on other nodes of the NVLink domain write them over NVLink.
-  exchange::mnnvl_mode exchange_mnnvl = exchange::mnnvl_mode::automatic;
   /// Distributed execution: the exchange's frame size; a positive multiple of 256.
   uint64_t exchange_frame_bytes = 8ull << 20;
   /// Distributed execution: send frames, shared by all peers.
@@ -338,8 +313,7 @@ struct operator_params {
   /// eligible when proven unique, or declared through `pin_table(..., unique_cols => [...])` on a
   /// matching materialized Parquet pin. Unknown or zero domains disable the gate, as do values
   /// above 1.
-  double dynamic_filter_domain_coverage_threshold =
-    sirius::op::default_dynamic_filter_domain_coverage_threshold;
+  double dynamic_filter_domain_coverage_threshold = 0.9;
 
   /// Hash-IN-list size limit as a fraction of the smallest known probe-GPU L2, in [0, 1]. Larger
   /// sets use Bloom; unknown L2 makes the hash IN-list ineligible.
@@ -362,14 +336,6 @@ struct operator_params {
   /// pin-time statistics capture and the serve-side survivor plan: a table pinned while the flag is
   /// off carries no zone maps and cannot prune until re-pinned with the flag on.
   bool enable_pinned_zone_map_pruning = true;
-
-  /// Enable cuDF hardware (on-GPU) decompression for compressed parquet scans. Off by default:
-  /// opt-in because the driver-only support probe returns true on GPUs (e.g. Turing/T4) whose
-  /// runtime path actually fails. When explicitly enabled, and every GPU reports support via
-  /// cucascade topology's runtime_properties, SiriusContext exports LIBCUDF_HW_DECOMPRESSION=ON
-  /// for the lifetime of the context so cuDF's parquet reader routes supported codecs through
-  /// the hardware decompression engine.
-  bool use_hw_decompression = false;
 
   /// Store eligible integer and fixed-point DECIMAL columns in carriers selected from exact
   /// per-chunk bounds during pinning. Matching pinned scans derive targets from recorded storage
@@ -489,80 +455,6 @@ struct distributed_config {
   static bool const default_register_options;
 };
 
-struct telemetry_config {
-  /// Off in released extensions (SIRIUS_DISTRIBUTION_DEFAULTS), on otherwise.
-  static bool const default_enable_quent;
-
-  bool enable_quent{default_enable_quent};
-  /// Capture NVTX ranges (Sirius and libcudf) into Quent; no-op when
-  /// enable_quent is false.
-  bool enable_nvtx{false};
-
-  std::string output_directory{"telemetry_data"};
-  std::string engine_name{"siriusDB"};
-  /// Optional override naming an NVTX injection library. Normally Sirius uses
-  /// its loadable DSO or the initializer embedded in a static DuckDB host. An
-  /// NVTX_INJECTION64_PATH already in the environment takes precedence.
-  std::string nvtx_injection_lib{};
-};
-
-/// Parameters controlling Simpatico compression. The unprefixed fields apply to
-/// pin_table(tier=>'host' or 'gpu'); the spill_ fields apply to batches the downgrade
-/// executor spills to the host or disk tier.
-struct compression_config {
-  /// Attempt Simpatico compression for host/GPU pins by default. Explicit table
-  /// plans override automatic spill-policy selection; size/ratio gates and
-  /// encoding failures may leave chunks uncompressed. A per-call opt-out wins.
-  bool enable_pin_table_compression{true};
-
-  /// Minimum chunk size (uncompressed bytes) below which compression is
-  /// skipped and the chunk is stored uncompressed.  0 = no threshold.
-  std::size_t min_batch_size_bytes{1ULL * 1024 * 1024};  // 1 MiB
-
-  /// Maximum compressed footprint, as a fraction of the batch's original device
-  /// size, for the compressed form to be kept.  When the compressed header +
-  /// payload exceeds this fraction of the original (i.e. compression saved too
-  /// little), the compressed data is discarded and the uncompressed batch is used.
-  /// Must be finite and non-negative. Values above 1 deliberately allow compressed
-  /// representations that expand relative to the original batch.
-  //  Default 0.75 (that coincides with a 1.33x compression ratio).
-  double max_compressed_fraction{0.75};
-
-  /// Select plans automatically for a GPU-tier pin only when its uncompressed size (the first
-  /// chunk's bytes per row times the table's rows) is at least this fraction of the memory of
-  /// the GPUs it pins to. A smaller pin is stored uncompressed: it frees little GPU memory and
-  /// its scans still pay for decoding. Host pins are not gated, as fewer bytes always shorten
-  /// their host-to-device copies. Explicit table plans are not gated either. Finite and
-  /// non-negative; 0 disables the gate.
-  double min_table_device_fraction{0.05};
-
-  /// Directory containing per-table Simpatico plan files for input-table
-  /// compression.  Each file is named "<table_name>.<ext>" (any extension);
-  /// its contents are the multi-column plan DSL (columns separated by "---"
-  /// lines) passed to simpatico::compress_with_plan after column selection.
-  /// An empty directory setting or no readable, nonempty matching file selects plans
-  /// automatically. A matching plan that does not cover pinned columns leaves the pin raw.
-  std::string input_plan_dir{};
-
-  /// Store batches the downgrade executor spills to the host or disk tier
-  /// Simpatico-compressed, with per-type default plans, and decode them on their way
-  /// back to the GPU. A batch whose compressed form saves too little (see
-  /// spill_max_compressed_fraction) or fails to encode spills uncompressed.
-  bool enable_spill_compression{false};
-
-  /// Batches smaller than this spill uncompressed.
-  std::size_t spill_min_batch_bytes{64ULL * 1024 * 1024};  // 64 MiB
-
-  /// Keep a spilled batch compressed only when its header + payload is at most this
-  /// fraction of the batch's device size. Finite and non-negative; values above 1
-  /// allow compressed forms that expand relative to the original batch.
-  double spill_max_compressed_fraction{0.75};
-
-  /// Encode a spilled batch only when this fraction of its size could be reserved in
-  /// its GPU memory space (the encoder's headroom); otherwise it spills uncompressed.
-  /// In [0, 1]; 0 skips the check.
-  double spill_encode_reserve_fraction{0.5};
-};
 
 class configuration_input_error : public std::runtime_error {
  public:
@@ -576,64 +468,6 @@ class node;
 struct user_config;
 }  // namespace config
 
-/// The egress NIC a REST pool would use (the configured @c rest.interface, else the default
-/// route's interface), as cuCascade discovers it; @c nullopt when there is none or it cannot be
-/// read.  cuCascade's own discovery in production.
-using egress_nic_probe = std::function<std::optional<cucascade::memory::nic_topology>(
-  std::string_view configured_interface)>;
-
-/// cuCascade's egress-NIC discovery, exactly as the REST pool planner runs it.  Never throws.
-[[nodiscard]] std::optional<cucascade::memory::nic_topology> discover_egress_nic(
-  std::string_view configured_interface);
-
-/// Whether the REST reactor count may be sized from the egress NIC rather than from the CPU count:
-/// kernel TLS is loaded and the NIC's queue IRQs are steered to a strict subset of its NUMA node's
-/// cores.  When the NIC also has fewer than @c exec::rest_reactors_max IRQ CPUs, the default is one
-/// reactor per IRQ CPU (at least @c exec::rest_reactors_min_kernel_tls); see
-/// @c rest_reactor_irq_cpus and @c exec::derive_thread_defaults.
-[[nodiscard]] bool rest_reactors_sized_from_nic(
-  cucascade::memory::kernel_tls_info const& kernel_tls,
-  std::optional<cucascade::memory::nic_topology> const& egress_nic) noexcept;
-
-/// The IRQ CPU count the REST reactor default maps to: the egress NIC's IRQ CPU count when
-/// @c rest_reactors_sized_from_nic, otherwise 0 (the CPU-count default applies).
-[[nodiscard]] std::size_t rest_reactor_irq_cpus(
-  cucascade::memory::kernel_tls_info const& kernel_tls,
-  std::optional<cucascade::memory::nic_topology> const& egress_nic) noexcept;
-
-/// The @c rest.max_connections default: 128 with kernel TLS loaded, 64 (cuCascade's default)
-/// without.  Capped at half of @p queue_depth (each connection needs a primary and a cancel SQE),
-/// so an explicit smaller @c rest.queue_depth stays valid.
-[[nodiscard]] std::size_t default_rest_max_connections(
-  cucascade::memory::kernel_tls_info const& kernel_tls, std::size_t queue_depth) noexcept;
-
-/// The @c rest.min_mtu default for @p egress_nic: the NIC's MTU when the topology reports a
-/// jumbo-frame interface (an MTU above the standard Ethernet 1500), so a connection that negotiated
-/// smaller segments is rejected and retried on the next address; 0 (no check) otherwise, including
-/// when there is no NIC information.
-[[nodiscard]] std::size_t default_rest_min_mtu(
-  std::optional<cucascade::memory::nic_topology> const& egress_nic) noexcept;
-
-/// The CPUs a REST pool built from (@c rest_n_reactors, @c rest) would pin to, sorted:
-/// cuCascade's @c planned_reactor_cpus in production.  May throw.
-using rest_reactor_cpu_planner =
-  std::function<std::vector<int>(std::size_t n_reactors, cucascade::io::rest::config const& rest)>;
-
-/**
- * @brief Remove the CPUs the pinned REST reactors will take from each of @p pools.
- *
- * A pool without an affinity starts from @p allowed (the configuring thread's mask); a pool
- * whose affinity lies entirely on reactor CPUs keeps it rather than losing every CPU.
- *
- * @return The reserved CPUs, sorted; empty when nothing is reserved (the switch is off, planning
- * failed, the reactors run unpinned, or they would take every allowed CPU), and the pools are
- * then left untouched.
- */
-[[nodiscard]] std::vector<int> reserve_cpus_for_rest_reactors(
-  scan_manager::scan_manager_config const& scan_manager,
-  rest_reactor_cpu_planner const& plan,
-  std::vector<int> const& allowed,
-  std::span<exec::thread_pool_config* const> pools);
 
 struct sirius_config {
   sirius_config()  = default;
@@ -647,55 +481,25 @@ struct sirius_config {
   void apply_defaults();
   [[nodiscard]] int max_concurrent_queries() const noexcept { return _max_concurrent_queries; }
 
-  [[nodiscard]] const cucascade::memory::system_topology_info& get_hw_topology() const noexcept
+  /// The device backend's devices and the host's NUMA nodes this configuration was resolved for.
+  [[nodiscard]] const accel::device_topology& get_hw_topology() const noexcept
   {
     return _hw_topology;
   }
+
+  /// The `sirius.device_backend` name: the accelerator devices pipelines run on.
+  [[nodiscard]] const std::string& get_device_backend() const noexcept { return _device_backend; }
 
   [[nodiscard]] const std::vector<sirius::accel::memory_space_config>&
   get_memory_space_configs() const noexcept;
 
   [[nodiscard]] const creator::task_creator_config& get_task_creator_config() const noexcept;
 
-  [[nodiscard]] const scan_manager::scan_manager_config& get_scan_manager_config() const noexcept;
-
-  /// The read path's caching configuration (the
-  /// @c sirius.executor.scan_manager.cache YAML block).  Stored inside the
-  /// scan_manager config, which is its only consumer, so the two can never
-  /// disagree.
-  [[nodiscard]] const cucascade::io::cache::config& get_cache_config() const noexcept
-  {
-    return _scan_manager_config.cache;
-  }
-
-  /// Overwrite the stored scan_manager_config. Allows callers (e.g.
-  /// SiriusContext::initialize()) to persist runtime-derived wiring so a later
-  /// get_scan_manager_config() reflects the actual scan_manager state.
-  void set_scan_manager_config(scan_manager::scan_manager_config config) noexcept;
-
-  /// Set the in-memory S3 fallback. Credentials are never loaded from YAML.
-  /// Set this before initializing consumers of the scan-manager configuration.
-  void set_object_store_config(cucascade::io::object_store_config config) noexcept;
 
   [[nodiscard]] const exec::thread_pool_config& get_gpu_pipeline_executor_config() const noexcept;
 
-  /// Process CPU boundary shared by pool startup, metadata placement and lazy I/O/exchange.
-  [[nodiscard]] const std::vector<int>& get_startup_cpus() const noexcept
-  {
-    return _scan_manager_config.startup_cpus;
-  }
-
-  /// Startup CPUs for unconfigured worker/management and exchange threads, excluding
-  /// reserved reactor CPUs when any were reserved. Explicit pool masks remain authoritative
-  /// within the process boundary.
-  [[nodiscard]] std::vector<int> get_worker_startup_cpus() const;
-
-  /// CPUs reserved for the pinned REST reactors and kept out of every Sirius
-  /// thread pool's affinity; empty when nothing is reserved.
-  [[nodiscard]] const std::vector<int>& get_rest_reactor_cpus() const noexcept
-  {
-    return _rest_reactor_cpus;
-  }
+  /// The CPUs this process may run on, as of resolution; every thread pool stays within them.
+  [[nodiscard]] const std::vector<int>& get_startup_cpus() const noexcept { return _startup_cpus; }
 
   [[nodiscard]] const exec::downgrade_executor_config& get_downgrade_executor_config()
     const noexcept;
@@ -707,25 +511,6 @@ struct sirius_config {
 
   [[nodiscard]] operator_params& get_operator_params() noexcept { return _operator_params; }
 
-  [[nodiscard]] const telemetry_config& get_telemetry_config() const noexcept
-  {
-    return _telemetry_config;
-  }
-
-  [[nodiscard]] const compression_config& get_compression_config() const noexcept
-  {
-    return _compression_config;
-  }
-
-  [[nodiscard]] compression_config& get_compression_config() noexcept
-  {
-    return _compression_config;
-  }
-
-  output::parquet_compression parquet_output_compression() const noexcept
-  {
-    return _parquet_output_compression;
-  }
 
   /// How many GPUs to allocate per query. 0 = use all active GPUs (default).
   /// Limits each query to the first @c gpus_per_query entries of the sorted
@@ -735,49 +520,21 @@ struct sirius_config {
  private:
   friend class parsed_sirius_config;
 
-  /// Apply the knobs derived from the rest of the configuration: the readahead
-  /// scan budgets, the @c pipeline_width stamp and the uring prefetch
-  /// reactors, in that order. Called by
-  /// parsed_sirius_config::resolve after memory capacities and operator
-  /// defaults are resolved.
-  void finalize_derived_config();
+  /// Restrict every thread pool's affinity to the startup CPUs.
+  void restrict_pool_affinity();
 
-  /// Re-default @c _scan_manager_config.rest.n_max_concurrent_scans to a
-  /// multiple of the configured pipeline pool size. Object-store reads are
-  /// latency-bound, so the readahead needs several splits in flight per pipeline
-  /// thread to stay ahead of demand. Called from
-  /// @ref finalize_derived_config; an explicit config value is left alone.
-  void derive_rest_scan_budget();
-
-  /// Re-default @c _scan_manager_config.uring.n_max_concurrent_scans to the
-  /// configured pipeline pool size (one scan per pipeline thread), so the local
-  /// readahead runs with the width the executor can actually use. Called from
-  /// @ref finalize_derived_config; an explicit config value (an explicit 0
-  /// included) is left alone.
-  void derive_uring_scan_budget();
-
-  /// Restrict the GPU pipeline, scan manager, task creator and downgrade pools
-  /// to the CPUs the REST reactors will not pin to (see
-  /// @c scan_manager_config::reserve_rest_reactor_cpus).  Called from
-  /// @ref finalize_derived_config.
-  void reserve_rest_reactor_cpus();
-
-  cucascade::memory::system_topology_info _hw_topology{};
+  accel::device_topology _hw_topology{};
+  std::string _device_backend{accel::default_device_backend_name};
+  std::vector<int> _startup_cpus;
   int _gpus_per_query = 0;
   std::vector<sirius::accel::memory_space_config> _memory_space_configs;
   creator::task_creator_config _task_creator_config;
   /// Query admission limit (`sirius.max_concurrent_queries`).
   int _max_concurrent_queries{1};
-  scan_manager::scan_manager_config _scan_manager_config{};
   exec::thread_pool_config _gpu_pipeline_executor_config{
     .num_threads = exec::default_gpu_pipeline_num_threads, .thread_name_prefix = "gpu_pipeline"};
   exec::downgrade_executor_config _downgrade_executor_config;
   operator_params _operator_params;
-  telemetry_config _telemetry_config;
-  compression_config _compression_config;
-  /// CPUs the REST reactors will pin to, reserved from the thread pools (empty: none).
-  std::vector<int> _rest_reactor_cpus;
-  output::parquet_compression _parquet_output_compression{output::parquet_compression::snappy};
 };
 
 /// Validated configuration intent. Construction and parsing never discover hardware.
@@ -801,17 +558,10 @@ class parsed_sirius_config {
   static parsed_sirius_config from_user_config(const config::user_config& user);
   /// What the user configured, read back: the values the user defined, fallbacks for the rest.
   [[nodiscard]] const config::user_config& get_user_config() const noexcept;
-  [[nodiscard]] const telemetry_config& get_telemetry_config() const noexcept;
   [[nodiscard]] const operator_params& get_operator_params() const noexcept;
-  [[nodiscard]] const compression_config& get_compression_config() const noexcept;
-  [[nodiscard]] output::parquet_compression parquet_output_compression() const noexcept;
-  /// The scan-manager settings as parsed (backend selection, REST tuning, cache). Lets an
-  /// embedder check backend-dependent options before the engine is brought up.
-  [[nodiscard]] const scan_manager::scan_manager_config& get_scan_manager_config() const noexcept;
-  /// @p probe finds the egress NIC, once, when a value derived from it is unnamed (the REST reactor
-  /// count, which also needs loaded kernel TLS, or @c rest.min_mtu); tests inject a fixed NIC.
-  [[nodiscard]] sirius_config resolve(const cucascade::memory::system_topology_info& topology,
-                                      const egress_nic_probe& probe = discover_egress_nic) const;
+  /// The `sirius.device_backend` name.
+  [[nodiscard]] const std::string& get_device_backend() const noexcept;
+  [[nodiscard]] sirius_config resolve(const accel::device_topology& topology) const;
 
  private:
   struct Impl;
@@ -823,23 +573,19 @@ class parsed_sirius_config {
 };
 
 /**
- * @brief Resolve what the user configured against this machine: memory spaces through the
- * cuCascade configurator, hardware-derived defaults for every value the user left unset (thread
- * and reactor counts, batch sizes, REST limits from the egress NIC), and the checks that need
- * them.
+ * @brief Resolve what the user configured against this machine: memory spaces for the selected
+ * devices and the NUMA nodes, hardware-derived defaults for every value the user left unset
+ * (thread counts, batch sizes), and the checks that need them.
  *
- * @param probe finds the egress NIC when a value derived from it is unset; tests inject one.
  * @throws configuration_input_error when the configuration cannot work on @p topology.
  */
-[[nodiscard]] sirius_config create_sirius_config(
-  const config::user_config& user,
-  const cucascade::memory::system_topology_info& topology,
-  const egress_nic_probe& probe = discover_egress_nic);
+[[nodiscard]] sirius_config create_sirius_config(const config::user_config& user,
+                                                 const accel::device_topology& topology);
 
 /**
  * @brief The user configuration that reproduces @p resolved: @p user's values and fallbacks, plus
- * every value resolution derived from the machine for an option @p user left unset (thread and
- * reactor counts, scan budgets, REST limits, preparation limits, batch sizes, the GPU count, and
+ * every value resolution derived from the machine for an option @p user left unset (thread
+ * counts, batch sizes, the device count, and
  * the initial host pools when every NUMA node got the same count). Resolving it again on the same
  * machine gives a configuration that runs with the same values.
  */

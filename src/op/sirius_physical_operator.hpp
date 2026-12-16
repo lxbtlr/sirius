@@ -17,17 +17,12 @@
 #pragma once
 #include "config.hpp"
 #include "duckdb/common/common.hpp"
-#include "expression_evaluator/query_policy.hpp"
 #include "helper/logical_type.hpp"
 #include "helper/types.hpp"
-#include "late_mat/defer_directive.hpp"
 #include "memory/size_arithmetic.hpp"
 #include "op/partition_placement.hpp"
 #include "op/sirius_physical_operator_type.hpp"
 #include "sirius/exception.hpp"
-#include "telemetry-bridge/gen/quent.hpp"
-
-#include <cudf/types.hpp>
 
 #include "accel/data_batch.hpp"
 #include "accel/data_repository.hpp"
@@ -47,12 +42,7 @@
 
 namespace sirius {
 
-struct expression_query_caches;
 struct operator_params;
-
-namespace telemetry {
-struct batch_telemetry_info;
-}  // namespace telemetry
 
 namespace op {
 class sirius_physical_operator;
@@ -65,29 +55,18 @@ class sirius_meta_pipeline;
 }  // namespace pipeline
 namespace planner {
 class sirius_physical_plan_generator;
-//! The only writer of the two late-materialization halves; see `deferred_output()`.
-bool install_count_deferral(op::sirius_physical_operator& scan,
-                            late_mat::deferred_scan_output output);
-
-bool install_rider(op::sirius_physical_operator& scan,
-                   op::sirius_physical_operator& port,
-                   late_mat::defer_pair pair);
-
-bool install_deferral(op::sirius_physical_operator& scan,
-                      op::sirius_physical_operator& port,
-                      late_mat::defer_pair pair);
 }  // namespace planner
 namespace op {
 
 enum class TaskCreationHint { WAITING_FOR_INPUT_DATA, READY };
 
 /**
- * @brief Display name of a memory tier for telemetry attributes.
+ * @brief Display name of a memory tier for logs.
  */
 [[nodiscard]] constexpr const char* tier_display_name(::sirius::accel::tier tier)
 {
   switch (tier) {
-    case ::sirius::accel::tier::DEVICE: return "GPU";
+    case ::sirius::accel::tier::DEVICE: return "DEVICE";
     case ::sirius::accel::tier::HOST: return "HOST";
     case ::sirius::accel::tier::DISK: return "DISK";
     default: return "UNKNOWN";
@@ -208,7 +187,7 @@ class operator_data {
   [[nodiscard]] virtual std::size_t get_estimated_size_in_bytes() const { return 0; }
 
   /**
-   * @brief Summarize where this data currently lives, for telemetry.
+   * @brief Summarize where this data currently lives, for logs.
    *
    * Returns a '+'-joined set of memory tiers in tier order (e.g. "GPU+HOST"),
    * "SOURCE" for fresh reads from a datasource, or "UNKNOWN" when the subclass
@@ -596,13 +575,6 @@ class sirius_physical_operator {
 
   virtual std::string params_to_string() const { return ""; }
 
-  //! What the operator adds to its pipeline's Quent declaration, under its name and id there;
-  //! nullopt for nothing.
-  [[nodiscard]] virtual std::optional<quent::DynamicAttributes> telemetry_attributes() const
-  {
-    return std::nullopt;
-  }
-
   virtual std::string to_string() const;
 
   void print() const;
@@ -621,67 +593,8 @@ class sirius_physical_operator {
     return true;
   }
 
-  //! Return the optional physical output schema. Empty means the native schema derived from
-  //! get_types().
-  [[nodiscard]] const std::vector<cudf::data_type>& get_physical_types() const noexcept
-  {
-    return _physical_types;
-  }
-
-  [[nodiscard]] bool has_physical_overrides() const noexcept { return !_physical_types.empty(); }
-
-  /// The owning pipeline supplies query policy; standalone operators use fixed defaults.
-  [[nodiscard]] expression_query_policy expression_policy() const noexcept;
+  /// The owning pipeline supplies operator parameters; standalone operators use fixed defaults.
   [[nodiscard]] const sirius::operator_params& operator_options() const noexcept;
-
-  [[nodiscard]] bool like_swar_fastpath_enabled() const noexcept;
-
-  [[nodiscard]] std::shared_ptr<expression_query_caches const> expression_caches() const noexcept;
-
-  //! Install a complete physical output schema. Callers must supply one entry per logical column;
-  //! keeping this invariant local prevents a partial sidecar from silently shifting columns.
-  void set_physical_types(std::vector<cudf::data_type> schema)
-  {
-    if (!schema.empty() && schema.size() != types.size()) {
-      throw internal_exception("physical schema width {} does not match logical schema width {}",
-                               schema.size(),
-                               types.size());
-    }
-    _physical_types = std::move(schema);
-  }
-
-  //! Return the optional per-column alternate carriers. A column with an entry may arrive, batch
-  //! by batch, in either its expected carrier or this one. Empty means no column has one.
-  [[nodiscard]] const std::vector<std::optional<cudf::data_type>>& get_alternate_physical_types()
-    const noexcept
-  {
-    return _alternate_physical_types;
-  }
-
-  //! Whether @p type is the alternate carrier recorded for output column @p column. STRING is the
-  //! alternate of every DICTIONARY32 carrier without a record: a dictionary carrier is a hint.
-  [[nodiscard]] bool is_alternate_physical_type(std::size_t column,
-                                                cudf::data_type type) const noexcept
-  {
-    if (column < _physical_types.size() &&
-        _physical_types[column].id() == cudf::type_id::DICTIONARY32 &&
-        type.id() == cudf::type_id::STRING) {
-      return true;
-    }
-    return column < _alternate_physical_types.size() && _alternate_physical_types[column] == type;
-  }
-
-  //! Install the per-column alternate carriers, one entry per logical column, or none.
-  void set_alternate_physical_types(std::vector<std::optional<cudf::data_type>> schema)
-  {
-    if (!schema.empty() && schema.size() != types.size()) {
-      throw internal_exception(
-        "alternate physical schema width {} does not match logical schema width {}",
-        schema.size(),
-        types.size());
-    }
-    _alternate_physical_types = std::move(schema);
-  }
 
   //! Get the unique operator ID.
   //! Throws if the plan was not numbered by `pipeline::assign_operator_ids`. An unassigned
@@ -701,27 +614,6 @@ class sirius_physical_operator {
   //! Whether this operator has been numbered yet.
   [[nodiscard]] bool has_operator_id() const noexcept { return operator_id != invalid_operator_id; }
 
-  //! Bundle this operator's telemetry attribution (context + producing pipeline)
-  //! for passing to the data_batch factories. Returns {nullptr, nil-UUID} if this
-  //! operator has no pipeline set.
-  [[nodiscard]] telemetry::batch_telemetry_info batch_telemetry() const;
-
-  //! The late-materialization half this operator carries, if any. Both are empty on every
-  //! operator unless `enable_late_materialization` is on AND the pair installed; they are written
-  //! once, at query prepare, before any task runs, and only read from then on.
-  //!
-  //! A scan carries the producing half (stop emitting these positions' values) and its port
-  //! carries the consuming half (put them back). Stamped only by
-  //! `planner::install_deferral`, which writes both or neither — an operator holding one half
-  //! alone either loses the data or corrupts a batch that was already correct.
-  [[nodiscard]] late_mat::deferred_scan_output const& deferred_output() const noexcept
-  {
-    return _deferred_output;
-  }
-  [[nodiscard]] late_mat::port_materialize_directive const& port_directive() const noexcept
-  {
-    return _port_directive;
-  }
 
   //! This operator's parent in the physical plan tree, or nullptr at the root. Stamped by
   //! `sirius_physical_plan_generator::set_parent_ops` after plan generation completes.
@@ -889,10 +781,6 @@ class sirius_physical_operator {
     ::sirius::accel::data_repository* repo;
     std::shared_ptr<pipeline::sirius_pipeline> src_pipeline;
     std::shared_ptr<pipeline::sirius_pipeline> dest_pipeline;
-    //! A UUID for a port on an operator at the beginning of a
-    // pipeline. This port receives data from a prior pipeline,
-    // forming an incoming edge from that pipeline.
-    quent::Uuid source_port_uuid{quent::now_v7()};
   };
 
   /// Describes a downstream operator's port to which data is pushed
@@ -901,18 +789,6 @@ class sirius_physical_operator {
     sirius_physical_operator* next_operator;
     //! The port name on the downstream operator to push data into
     std::string_view next_operator_port_name;
-    //! A UUID to encode the concept of a pseudo port, to conform to the model of quent,
-    // that sits on an operator, at the end of a pipeline, sending data to a downstream
-    // pipeline's first operator's receiving port, forming a directed edge from the current
-    // operator's pipeline to the next_operator's pipeline:
-    // ┌─ pipeline A ──────────────────┐  ┌─ pipeline B ──────────────────┐
-    // │          ┌─ last op ───────┐  │  │  ┌─ first op ──────┐          │
-    // │ ┌────┐   │ ┌─ pseudo ┐     │  │  │  │     ┌─ port ─┐  │   ┌────┐ │
-    // │ │ op │...│ │        *───────────────────────▶      │  │...│ op │ │
-    // │ └────┘   │ └─ port ──┘     │  │  │  │     └────────┘  │   └────┘ │
-    // │          └─────────────────┘  │  │  └─────────────────┘          │
-    // └───────────────────────────────┘  └───────────────────────────────┘
-    quent::Uuid pseudo_sink_port_uuid;
   };
 
   /**
@@ -1009,21 +885,6 @@ class sirius_physical_operator {
   sirius_physical_operator* _parent_op = nullptr;
 
  private:
-  //! Optional physical cuDF carrier schema for this operator's output. SQL semantics always use
-  //! `types`; an empty vector means every column uses its native carrier. This sidecar lets scan
-  //! materialization keep bounded integer and fixed-point DECIMAL values narrow without lying
-  //! about their logical type. Private so the complete-or-absent invariant enforced by
-  //! set_physical_types() cannot be bypassed by direct assignment.
-  std::vector<cudf::data_type> _physical_types;
-  //! Optional second carrier per output column, for columns whose carrier varies between batches
-  //! (a wide integer SUM's partials are INT64 or DECIMAL128). See set_alternate_physical_types().
-  std::vector<std::optional<cudf::data_type>> _alternate_physical_types;
-
-  //! See `deferred_output()` / `port_directive()`. Private and written through one friend, so
-  //! the two halves cannot be installed apart.
-  late_mat::deferred_scan_output _deferred_output;
-  late_mat::port_materialize_directive _port_directive;
-
   //! See add_finalize_listener().
   std::vector<std::function<void()>> _finalize_listeners;
 
@@ -1031,18 +892,6 @@ class sirius_physical_operator {
   void set_parent_op(sirius_physical_operator* parent_op) noexcept { _parent_op = parent_op; }
 
   friend class ::sirius::planner::sirius_physical_plan_generator;
-  friend bool ::sirius::planner::install_deferral(sirius_physical_operator&,
-                                                  sirius_physical_operator&,
-                                                  late_mat::defer_pair);
-  //! The same complete-or-absent contract for a rider joining an installed
-  //! ride: it writes the rider's scan half and the port's merged directive, or
-  //! neither.
-  friend bool ::sirius::planner::install_rider(sirius_physical_operator&,
-                                               sirius_physical_operator&,
-                                               late_mat::defer_pair);
-  //! The one deferral with no second half: see planner::install_count_deferral.
-  friend bool ::sirius::planner::install_count_deferral(sirius_physical_operator&,
-                                                        late_mat::deferred_scan_output);
 };
 
 }  // namespace op

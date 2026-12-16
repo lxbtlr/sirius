@@ -19,8 +19,6 @@
 #include "expression/ast/node.hpp"
 #include "op/sirius_physical_operator.hpp"
 
-#include <cudf/types.hpp>
-
 #include <memory>
 #include <variant>
 #include <vector>
@@ -34,11 +32,11 @@ struct passthrough {};
 
 /// @brief How a filter projects its surviving rows on the way out:
 ///  - passthrough                    keep every input column, in input order.
-///  - std::vector<cudf::size_type>   gather exactly these input columns, in output order, so
+///  - std::vector<int>   gather exactly these input columns, in output order, so
 ///                                   columns referenced only by the predicate are evaluated but
 ///                                   never materialized (folds a trailing projection into the
 ///                                   filter's gather). Non-empty by construction.
-using output_mask = std::variant<passthrough, std::vector<cudf::size_type>>;
+using output_mask = std::variant<passthrough, std::vector<int>>;
 
 /// @brief A Sirius filter operator.
 class sirius_physical_filter : public sirius_physical_operator {
@@ -54,7 +52,7 @@ class sirius_physical_filter : public sirius_physical_operator {
   sirius_physical_filter(duckdb::vector<sirius::logical_type> types,
                          std::unique_ptr<sirius::ast::node> expression,
                          std::size_t estimated_cardinality,
-                         std::vector<cudf::size_type> output_indices);
+                         std::vector<int> output_indices);
   sirius_physical_filter(duckdb::vector<sirius::logical_type> types,
                          std::unique_ptr<sirius::ast::node> expression,
                          std::size_t estimated_cardinality);

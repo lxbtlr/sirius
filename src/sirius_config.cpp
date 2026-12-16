@@ -26,17 +26,9 @@
 #include "log/logging.hpp"
 #include "memory/size_arithmetic.hpp"
 
-#include <cuda_runtime_api.h>
-
-#include <cucascade/exec/thread_util.hpp>
-#include <cucascade/io/rest/config.hpp>
-#include <cucascade/io/rest/rest_ioctx.hpp>
-#include <cucascade/io/tls/config.hpp>
-#include <cucascade/io/uring/config.hpp>
 #include "accel/accel_memory_config.hpp"
-#include <cucascade/memory/cpu_constraints.hpp>
-#include <cucascade/memory/net_topology.hpp>
-#include <cucascade/memory/reservation_manager_configurator.hpp>
+#include "accel/device_backend.hpp"
+
 #include <unistd.h>
 #include <yaml-cpp/yaml.h>
 
@@ -64,32 +56,10 @@ namespace sirius {
 
 namespace config {
 
-uint64_t derived_default_batch_size()
-{
-  // cudaGetDeviceCount/Properties honor CUDA_VISIBLE_DEVICES and do not create a context.
-  static uint64_t const value = [] {
-    int device_count = 0;
-    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) {
-      return DEFAULT_BATCH_SIZE;
-    }
-    uint64_t min_total = 0;
-    for (int id = 0; id < device_count; ++id) {
-      cudaDeviceProp prop{};
-      if (cudaGetDeviceProperties(&prop, id) != cudaSuccess) { continue; }
-      auto const total = static_cast<uint64_t>(prop.totalGlobalMem);
-      min_total        = min_total == 0 ? total : std::min(min_total, total);
-    }
-    if (min_total == 0) { return DEFAULT_BATCH_SIZE; }
-    constexpr uint64_t min_batch = 512ULL * 1024 * 1024;       // 512 MiB floor
-    constexpr uint64_t max_batch = 5ULL * 1024 * 1024 * 1024;  // 5 GiB ceiling
-    return std::clamp(min_total / 40, min_batch, max_batch);   // 2.5%
-  }();
-  return value;
-}
+uint64_t derived_default_batch_size() { return DEFAULT_BATCH_SIZE; }
 
 }  // namespace config
 
-bool const telemetry_config::default_enable_quent       = !distribution_defaults;
 bool const distributed_config::default_register_options = !distribution_defaults;
 
 namespace {
@@ -136,74 +106,32 @@ operator_params operator_params::with_batch_size(uint64_t batch_size)
   return result;
 }
 
-// cuCascade's rest::config::validate() names struct fields; report them under their YAML keys.
-static std::string rest_yaml_key(std::string_view field)
-{
-  static constexpr std::pair<std::string_view, std::string_view> renamed[] = {
-    {"upkeep_interval", "upkeep_interval_ms"},
-    {"conn_max_age", "conn_max_age_s"},
-    {"retry_backoff_base", "retry_backoff_base_ms"},
-    {"retry_jitter", "retry_jitter_ms"},
-    {"connect_timeout", "connect_timeout_ms"},
-    {"dns_ttl", "dns_ttl_s"},
-    {"tls.fallback_rx", "tls.user_space_rx"},
-    {"tls.placement", "tls.recv_placement"},
-  };
-  for (auto const& [from, to] : renamed) {
-    if (field == from) { return std::string{to}; }
-  }
-  return std::string{field};
-}
-
-// cuCascade's rest::config::validate() on @p opt, its rejection named by YAML key below @p path.
-static std::optional<std::string> rest_config_error(cucascade::io::rest::config const& opt,
-                                                    std::string_view path)
-{
-  try {
-    opt.validate();
-  } catch (std::invalid_argument const& e) {
-    std::string_view what = e.what();
-    constexpr std::string_view prefix{"rest::config::"};
-    if (what.starts_with(prefix)) { what.remove_prefix(prefix.size()); }
-    auto const colon = what.find(": ");
-    if (colon == std::string_view::npos) {
-      return "'" + std::string(path) + "': " + std::string{what};
-    }
-    return "'" + std::string(path) + "." + rest_yaml_key(what.substr(0, colon)) +
-           "': " + std::string{what.substr(colon + 2)};
-  }
-  return std::nullopt;
-}
-
-// The REST fan-out against the reactor count, named under @p path ("rest" or a full path).
-static std::optional<std::string> rest_fan_out_error(scan_manager::scan_manager_config const& opt,
-                                                     std::string_view path)
-{
-  if (opt.rest_n_reactors > 0 && opt.rest.fan_out > opt.rest_n_reactors &&
-      opt.rest.fan_out != cucascade::io::rest::config{}.fan_out) {
-    return "'" + std::string(path) + ".fan_out': must be at most rest_n_reactors (" +
-           std::to_string(opt.rest_n_reactors) + ")";
-  }
-  return std::nullopt;
-}
-
 namespace {
 
 struct topology {
-  /// 0 (`num_gpus: all`, the default): every GPU visible to topology discovery
-  /// (CUDA_VISIBLE_DEVICES-aware).
+  /// 0 (`num_gpus: all`, the default): every device the backend has.
   std::variant<size_t, std::vector<int>> num_gpus_or_gpu_ids{size_t{0}};
-  /// 0 = all active GPUs per query (default). Positive value limits each query to the first
-  /// N entries of the sorted active-GPU list, reserving the rest for future concurrent queries.
+  /// 0 = all active devices per query (default). Positive value limits each query to the first
+  /// N entries of the sorted active-device list.
   int gpus_per_query{0};
 };
 
-/// Resolve the configured GPU count: explicit values pass through; 0 (auto) means every
-/// discovered GPU, or 1 when discovery found none (it leaves the ctor default in place).
-size_t resolve_num_gpus(size_t requested, const cucascade::memory::system_topology_info& hw)
+/// A capacity given as bytes, or as a fraction of @p total.
+std::size_t bytes_of(std::variant<double, std::uint64_t> const& value, std::size_t total)
 {
-  if (requested > 0) { return requested; }
-  return hw.num_gpus > 0 ? static_cast<size_t>(hw.num_gpus) : size_t{1};
+  if (auto const* bytes = std::get_if<std::uint64_t>(&value)) { return *bytes; }
+  return static_cast<std::size_t>(static_cast<double>(total) * std::get<double>(value));
+}
+
+/// A limit given as bytes or as a fraction of @p capacity, as a fraction of @p capacity.
+double fraction_of(std::variant<double, std::uint64_t> const& value, std::size_t capacity)
+{
+  if (auto const* bytes = std::get_if<std::uint64_t>(&value)) {
+    return capacity == 0
+             ? 0.0
+             : std::min(1.0, static_cast<double>(*bytes) / static_cast<double>(capacity));
+  }
+  return std::get<double>(value);
 }
 
 struct gpu_mem_config {
@@ -211,37 +139,13 @@ struct gpu_mem_config {
   std::variant<double, std::uint64_t> reservation_limit{1.0};
   double downgrade_trigger_fraction{0.8};
   double downgrade_stop_fraction{0.6};
-
-  void setup_configurator(cucascade::memory::reservation_manager_configurator& builder) const
-  {
-    if (std::holds_alternative<double>(usage_limit)) {
-      auto const fraction = std::get<double>(usage_limit);
-      // YAML permits zero; the configurator's fraction setter requires a positive value.
-      if (fraction == 0.0) {
-        builder.set_gpu_usage_limit(0);
-      } else {
-        builder.set_usage_limit_ratio_per_gpu(fraction);
-      }
-    } else {
-      builder.set_gpu_usage_limit(std::get<std::uint64_t>(usage_limit));
-    }
-    if (std::holds_alternative<double>(reservation_limit)) {
-      builder.set_reservation_fraction_per_gpu(std::get<double>(reservation_limit));
-    } else {
-      builder.set_reservation_limit_per_gpu(std::get<std::uint64_t>(reservation_limit));
-    }
-    builder.set_downgrade_fractions_per_gpu(downgrade_trigger_fraction, downgrade_stop_fraction);
-    // Keep the high-level path on Sirius's default. The low-level
-    // space.gpu[] replacement surface retains the diagnostic per-stream control.
-    builder.track_reservation_per_stream(false);
-  }
 };
 
 struct host_mem_config {
-  // Default to 90% of each backing NUMA node's RAM, or explicit bytes per NUMA node.
+  // Default to 90% of each NUMA node's RAM, or explicit bytes per NUMA node.
   std::variant<double, std::uint64_t> capacity{0.9};
   std::variant<double, std::uint64_t> reservation_limit{1.0};
-  // stop < trigger < reservation_limit, like the GPU tier. Host->disk eviction still
+  // stop < trigger < reservation_limit, like the device tier. Host->disk eviction still
   // needs a configured downgrade_root_dirs; without one the executor warns and skips.
   double downgrade_trigger_fraction{0.9};
   double downgrade_stop_fraction{0.8};
@@ -249,46 +153,97 @@ struct host_mem_config {
   std::size_t pool_size{sirius::accel::default_pool_size};
   // Omitted: 10% of NUMA RAM in whole pools, capped by the host capacity.
   std::optional<std::size_t> initial_number_pools;
-
-  void setup_configurator(cucascade::memory::reservation_manager_configurator& builder) const
-  {
-    // cucascade builds one numa_region_pinned_host_memory_resource per
-    // distinct NUMA node when the configurator sees this call. Relied upon by
-    // SiriusContext::initialize() which asserts host_spaces.size() ==
-    // topology.num_numa_nodes on the default path. YAML configs may override
-    // by explicitly setting per-space numa_id.
-    builder.use_numa_id_as_host_id();
-    if (std::holds_alternative<double>(reservation_limit)) {
-      builder.set_reservation_fraction_per_numa_region(std::get<double>(reservation_limit));
-    } else {
-      builder.set_reservation_limit_per_numa_region(std::get<std::uint64_t>(reservation_limit));
-    }
-    builder.set_downgrade_fractions_per_numa_region(downgrade_trigger_fraction,
-                                                    downgrade_stop_fraction);
-    if (std::holds_alternative<double>(capacity)) {
-      builder.set_usage_limit_ratio_per_numa_region(std::get<double>(capacity));
-    } else {
-      builder.set_per_numa_region_capacity(std::get<std::uint64_t>(capacity));
-    }
-    // cuCascade maps (chunk_size, block_size, initial_block_count) onto the host config's
-    // (block_size, pool_size, initial_number_pools). Its setter requires a positive count.
-    // build() only creates configs; resolve() replaces this temporary count before allocation.
-    builder.set_host_pool_features(block_size, pool_size, 1);
-  }
 };
 
 struct disk_mem_config {
   int id{0};
   std::size_t capacity_bytes{1024UL << 30};  // 1TB
   std::string downgrade_root_dirs;
-  bool allow_gds{true};
-
-  void setup_configurator(cucascade::memory::reservation_manager_configurator& builder) const
-  {
-    if (downgrade_root_dirs.empty() || capacity_bytes == 0) { return; }
-    builder.set_disk_mounting_point(id, capacity_bytes, downgrade_root_dirs, nullptr, allow_gds);
-  }
 };
+
+/// The device ids the topology selection names, checked against the backend's devices.
+std::vector<int> select_devices(topology const& topo, accel::device_topology const& hw)
+{
+  std::vector<int> available;
+  for (auto const& device : hw.devices) {
+    available.push_back(device.id);
+  }
+  if (auto const* ids = std::get_if<std::vector<int>>(&topo.num_gpus_or_gpu_ids)) {
+    for (int id : *ids) {
+      if (std::ranges::find(available, id) == available.end()) {
+        throw configuration_input_error("sirius.topology.gpu_ids: device " + std::to_string(id) +
+                                        " does not exist");
+      }
+    }
+    return *ids;
+  }
+  auto const count = std::get<size_t>(topo.num_gpus_or_gpu_ids);
+  if (count == 0) { return available; }
+  if (count > available.size()) {
+    throw configuration_input_error("sirius.topology.num_gpus: " + std::to_string(count) +
+                                    " devices requested, but the device backend has " +
+                                    std::to_string(available.size()));
+  }
+  available.resize(count);
+  return available;
+}
+
+std::vector<sirius::accel::memory_space_config> build_memory_spaces(
+  topology const& topo,
+  gpu_mem_config const& gpu,
+  host_mem_config const& host,
+  disk_mem_config const& disk,
+  accel::device_topology const& hw)
+{
+  std::vector<sirius::accel::memory_space_config> spaces;
+  for (int id : select_devices(topo, hw)) {
+    auto const& device = *std::ranges::find(hw.devices, id, &accel::device_info::id);
+    if (auto const* bytes = std::get_if<std::uint64_t>(&gpu.usage_limit);
+        bytes != nullptr && *bytes > device.memory_capacity) {
+      throw configuration_input_error(
+        "sirius.memory.gpu.usage_limit_bytes exceeds the capacity of device " +
+        std::to_string(id));
+    }
+    auto const capacity = bytes_of(gpu.usage_limit, device.memory_capacity);
+    spaces.emplace_back(sirius::accel::device_memory_space_config{
+      .device_id                  = id,
+      .reservation_limit_fraction = fraction_of(gpu.reservation_limit, capacity),
+      .downgrade_trigger_fraction = gpu.downgrade_trigger_fraction,
+      .downgrade_stop_fraction    = gpu.downgrade_stop_fraction,
+      .memory_capacity            = capacity});
+  }
+  if (host.block_size == 0 || host.pool_size == 0) {
+    throw configuration_input_error("memory.host: invalid block_size or pool_size");
+  }
+  if (host.pool_size > std::numeric_limits<std::size_t>::max() / host.block_size) {
+    throw configuration_input_error("memory.host: pool size in bytes overflows");
+  }
+  auto const pool_bytes = host.block_size * host.pool_size;
+  for (auto const& node : hw.numa_nodes) {
+    if (std::holds_alternative<double>(host.capacity) && node.memory_bytes == 0) {
+      throw configuration_input_error(
+        "memory.host: a capacity fraction needs the RAM of NUMA node " + std::to_string(node.id) +
+        "; set capacity_bytes explicitly");
+    }
+    auto const capacity = bytes_of(host.capacity, node.memory_bytes);
+    spaces.emplace_back(sirius::accel::host_memory_space_config{
+      .numa_id                    = node.id,
+      .reservation_limit_fraction = fraction_of(host.reservation_limit, capacity),
+      .downgrade_trigger_fraction = host.downgrade_trigger_fraction,
+      .downgrade_stop_fraction    = host.downgrade_stop_fraction,
+      .memory_capacity            = capacity,
+      .block_size                 = host.block_size,
+      .pool_size                  = host.pool_size,
+      .initial_number_pools =
+        host.initial_number_pools.value_or(std::min(node.memory_bytes / 10, capacity) / pool_bytes)});
+  }
+  if (!disk.downgrade_root_dirs.empty() && disk.capacity_bytes > 0) {
+    spaces.emplace_back(sirius::accel::disk_memory_space_config{.disk_id         = disk.id,
+                                                                .memory_capacity = disk.capacity_bytes,
+                                                                .mount_paths = disk.downgrade_root_dirs});
+  }
+  return spaces;
+}
 
 uint64_t effective_default_batch_size(
   const std::vector<sirius::accel::memory_space_config>& memory_space_configs)
@@ -334,12 +289,8 @@ struct parsed_sirius_config::Impl {
   config::user_config user;
   bool use_effective_gpu_capacity = false;
   struct {
-    bool pipeline{}, task_creator{}, downgrade{}, scan_manager{}, uring{}, rest{};
+    bool pipeline{}, task_creator{}, downgrade{};
   } explicit_threads;
-  /// Whether the YAML named scan_manager.rest.min_mtu, an explicit 0 included.
-  bool explicit_rest_min_mtu = false;
-  /// Whether the YAML named scan_manager.rest.max_connections.
-  bool explicit_rest_max_connections = false;
   std::vector<uint64_t operator_params::*> explicit_batch_settings;
 };
 
@@ -364,41 +315,15 @@ const operator_params& parsed_sirius_config::get_operator_params() const noexcep
 {
   return impl_->settings.get_operator_params();
 }
-output::parquet_compression parsed_sirius_config::parquet_output_compression() const noexcept
+const std::string& parsed_sirius_config::get_device_backend() const noexcept
 {
-  return impl_->settings.parquet_output_compression();
+  return impl_->settings.get_device_backend();
 }
-const compression_config& parsed_sirius_config::get_compression_config() const noexcept
-{
-  return impl_->settings.get_compression_config();
-}
-const telemetry_config& parsed_sirius_config::get_telemetry_config() const noexcept
-{
-  return impl_->settings.get_telemetry_config();
-}
-const scan_manager::scan_manager_config& parsed_sirius_config::get_scan_manager_config()
-  const noexcept
-{
-  return impl_->settings.get_scan_manager_config();
-}
-
-namespace {
-// Compatibility for internal callers explicitly requesting a resolved configuration.
-// Runtime entry points instead let SiriusContext discover hardware after telemetry starts.
-cucascade::memory::system_topology_info discover_configuration_topology()
-{
-  cucascade::memory::topology_discovery discovery;
-  if (!discovery.discover(cucascade::memory::NetworkDeviceVerification::EXISTS_ACTIVE_IP,
-                          /*with_runtime_attributes=*/true)) {
-    throw std::runtime_error("Failed to discover hardware topology");
-  }
-  return discovery.get_topology();
-}
-}  // namespace
 
 void sirius_config::apply_defaults()
 {
-  *this = parsed_sirius_config{}.resolve(discover_configuration_topology());
+  auto const backend = accel::make_device_backend(accel::default_device_backend_name);
+  *this              = parsed_sirius_config{}.resolve(accel::device_topology::discover(*backend));
 }
 
 parsed_sirius_config parsed_sirius_config::from_file(const std::filesystem::path& path)
@@ -422,11 +347,9 @@ parsed_sirius_config parsed_sirius_config::from_file(const std::filesystem::path
 
 void sirius_config::load_from_file(const std::filesystem::path& config_path)
 {
-  auto resolved =
-    parsed_sirius_config::from_file(config_path).resolve(discover_configuration_topology());
-  // Object-store settings are supplied programmatically, never through YAML.
-  resolved.set_object_store_config(_scan_manager_config.object_store);
-  *this = std::move(resolved);
+  auto parsed        = parsed_sirius_config::from_file(config_path);
+  auto const backend = accel::make_device_backend(parsed.get_device_backend());
+  *this              = parsed.resolve(accel::device_topology::discover(*backend));
 }
 
 parsed_sirius_config parsed_sirius_config::from_node(const YAML::Node& root,
@@ -480,6 +403,8 @@ try {
     if (auto const* value = option.get_if()) { target = *value; }
   };
 
+  settings._device_backend = user.device_backend.get();
+
   // -- topology
   if (auto const* ids = user.topology.gpus.get_if<std::vector<int>>()) {
     impl->topo.num_gpus_or_gpu_ids = *ids;
@@ -509,7 +434,6 @@ try {
   impl->disk_cfg.id                  = disk.disk_id.get();
   impl->disk_cfg.capacity_bytes      = disk.capacity_bytes.get().count();
   impl->disk_cfg.downgrade_root_dirs = disk.downgrade_root_dirs.get();
-  impl->disk_cfg.allow_gds           = disk.allow_gds.get();
   settings._max_concurrent_queries   = user.max_concurrent_queries.get();
 
   // -- executors
@@ -530,145 +454,6 @@ try {
   downgrade_cfg.copy_chunk_bytes              = downgrade.copy_chunk_bytes.get().count();
   named.downgrade                             = downgrade.num_threads.user_defined();
 
-  // -- scan manager
-  auto const& sm = user.executor.scan_manager;
-  auto& sm_cfg   = settings._scan_manager_config;
-  assign_if_set(sm.num_threads, sm_cfg.thread_pool.num_threads);
-  sm_cfg.thread_pool.cpu_affinity_list = sm.cpu_affinity.get();
-  sm_cfg.backend                       = sm.backend.get();
-  assign_if_set(sm.uring_n_reactors, sm_cfg.uring_n_reactors);
-  assign_if_set(sm.rest_n_reactors, sm_cfg.rest_n_reactors);
-  sm_cfg.reserve_rest_reactor_cpus  = sm.reserve_rest_reactor_cpus.get();
-  sm_cfg.httpfs_external_file_cache = sm.httpfs_external_file_cache.get();
-  sm_cfg.cufile_bulk_read           = sm.cufile_bulk_read.get();
-  if (auto const* scans = sm.max_readahead_scans.get_if()) { sm_cfg.max_readahead_scans = *scans; }
-  if (auto const* strategy = sm.readahead_strategy.get_if()) {
-    sm_cfg.readahead_strategy = *strategy;
-  }
-  named.scan_manager          = sm.num_threads.user_defined();
-  sm_cfg.num_threads_explicit = named.scan_manager;
-  named.uring                 = sm.uring_n_reactors.user_defined();
-  named.rest                  = sm.rest_n_reactors.user_defined();
-
-  auto& uring = sm_cfg.uring;
-  if (auto const* scans = sm.uring.n_max_concurrent_scans.get_if()) {
-    uring.n_max_concurrent_scans          = *scans;
-    uring.n_max_concurrent_scans_explicit = true;
-  }
-  uring.slices_per_pass    = sm.uring.slices_per_pass.get();
-  uring.range_batch_slices = sm.uring.range_batch_slices.get();
-
-  auto const& f               = sm.cufile;
-  auto& cufile                = sm_cfg.cufile;
-  cufile.lanes                = f.lanes.get();
-  cufile.lane_bytes           = f.lane_bytes.get().count();
-  cufile.coalesce_gap_bytes   = f.coalesce_gap_bytes.get().count();
-  cufile.coalesce_gap_ratio   = f.coalesce_gap_ratio.get();
-  cufile.read_slots_per_lane  = f.read_slots_per_lane.get();
-  cufile.register_per_slot    = f.register_per_slot.get();
-  cufile.high_priority_copies = f.high_priority_copies.get();
-  cufile.async_copies         = f.async_copies.get();
-  cufile.copy_poll_us         = static_cast<std::size_t>(f.copy_poll.get().count());
-  cufile.devices              = f.devices.get();
-
-  auto const& r = sm.rest;
-  auto& rest    = sm_cfg.rest;
-  if (auto const* scans = r.n_max_concurrent_scans.get_if()) {
-    rest.n_max_concurrent_scans          = *scans;
-    rest.n_max_concurrent_scans_explicit = true;
-  }
-  rest.request_timeout_s       = static_cast<long>(r.request_timeout.get().count());
-  rest.stall_speed_limit_bytes = static_cast<long>(r.stall_speed_limit_bytes.get().count());
-  rest.stall_time_s            = static_cast<long>(r.stall_time.get().count());
-  rest.merge_max_gap           = r.merge_max_gap.get().count();
-  rest.min_segment_bytes       = r.min_segment_bytes.get().count();
-  rest.max_segment_bytes       = r.max_segment_bytes.get().count();
-  rest.footer_probe_bytes      = r.footer_probe_bytes.get().count();
-  rest.list_max_matches        = r.list_max_matches.get();
-  rest.list_max_scanned        = r.list_max_scanned.get();
-  rest.retry_backoff_base      = r.retry_backoff_base.get();
-  rest.retry_jitter            = r.retry_jitter.get();
-  rest.max_retry_attempts      = r.max_retry_attempts.get();
-  rest.max_auth_retry_attempts = r.max_auth_retry_attempts.get();
-  rest.honor_retry_after       = r.honor_retry_after.get();
-  assign_if_set(r.max_connections, rest.max_connections);
-  rest.conn_max_age      = r.conn_max_age.get();
-  rest.upkeep_interval   = r.upkeep_interval.get();
-  rest.upkeep_http1      = r.upkeep_http1.get();
-  rest.connect_timeout   = r.connect_timeout.get();
-  rest.dns_ttl           = r.dns_ttl.get();
-  rest.dns_accumulate    = r.dns_accumulate.get();
-  rest.dns_max_addresses = r.dns_max_addresses.get();
-  // Validated to fit an int when read.
-  rest.keepalive_idle_s     = static_cast<int>(r.keepalive_idle.get().count());
-  rest.keepalive_interval_s = static_cast<int>(r.keepalive_interval.get().count());
-  rest.keepalive_count      = r.keepalive_count.get();
-  if (auto const* mtu = r.min_mtu.get_if()) { rest.min_mtu = mtu->count(); }
-  rest.mtu_reject_max_attempts        = r.mtu_reject_max_attempts.get();
-  rest.close_with_rst                 = r.close_with_rst.get();
-  rest.receive_buffer_bytes           = r.receive_buffer_bytes.get().count();
-  rest.queue_depth                    = r.queue_depth.get();
-  rest.wait_mode                      = r.wait_mode.get();
-  rest.iowq_max_unbound               = r.iowq_max_unbound.get();
-  rest.fan_out                        = r.fan_out.get();
-  rest.interface                      = r.interface.get();
-  rest.pin_to_irq_cpus                = r.pin_to_irq_cpus.get();
-  rest.raise_reactor_priority         = r.raise_reactor_priority.get();
-  impl->explicit_rest_min_mtu         = r.min_mtu.user_defined();
-  impl->explicit_rest_max_connections = r.max_connections.user_defined();
-
-  auto const& t                       = r.tls;
-  rest.tls.ktls                       = t.ktls.get();
-  rest.tls.fallback_rx                = t.user_space_rx.get();
-  rest.tls.placement                  = t.recv_placement.get();
-  rest.tls.min_version                = t.min_version.get();
-  rest.tls.max_version                = t.max_version.get();
-  rest.tls.expect_no_pad              = t.expect_no_pad.get();
-  rest.tls.session_cache              = t.session_cache.get();
-  rest.tls.session_cache_per_endpoint = t.session_cache_per_endpoint.get();
-  rest.tls.max_connection_bytes       = t.max_connection_bytes.get().count();
-  rest.tls.ciphersuites               = t.ciphersuites.get();
-  rest.tls.cipher_list                = t.cipher_list.get();
-  rest.tls.groups                     = t.groups.get();
-  rest.tls.sni_override               = t.sni_override.get();
-  rest.tls.allow_tls13_without_rekey  = t.allow_tls13_without_rekey.get();
-
-  auto& cache                           = sm_cfg.cache;
-  cache.mode                            = sm.cache.mode.get();
-  cache.eviction                        = sm.cache.eviction.get();
-  cache.min_prefetching_budget_fraction = sm.cache.min_prefetching_budget_fraction.get();
-  cache.eviction_threshold_fraction     = sm.cache.eviction_threshold_fraction.get();
-  cache.apply_mode();
-
-  auto& prefetcher             = sm_cfg.memory_prefetcher;
-  prefetcher.enable            = sm.memory_prefetcher.enable.get();
-  prefetcher.num_threads       = sm.memory_prefetcher.num_threads.get();
-  prefetcher.min_free_fraction = sm.memory_prefetcher.min_free_fraction.get();
-  prefetcher.poll_interval_ms =
-    static_cast<std::size_t>(sm.memory_prefetcher.poll_interval.get().count());
-  prefetcher.drain_quiet_ms =
-    static_cast<std::size_t>(sm.memory_prefetcher.drain_quiet.get().count());
-
-  auto const& prep          = sm.preparation;
-  auto& prep_cfg            = sm_cfg.preparation;
-  auto const optional_count = [](auto const& option) -> std::optional<std::size_t> {
-    if (auto const* value = option.get_if()) { return *value; }
-    return std::nullopt;
-  };
-  prep_cfg.max_inflight_metadata_jobs = optional_count(prep.max_inflight_metadata_jobs);
-  prep_cfg.max_inflight_dv_jobs       = optional_count(prep.max_inflight_dv_jobs);
-  prep_cfg.lookahead_batches          = optional_count(prep.lookahead_batches);
-  prep_cfg.max_control_work           = optional_count(prep.max_control_work);
-  prep_cfg.drain_quantum              = optional_count(prep.drain_quantum);
-  prep_cfg.coordinator_workers        = optional_count(prep.coordinator_workers);
-  prep_cfg.native_reader_workers      = optional_count(prep.native_reader_workers);
-  prep_cfg.max_native_readers         = optional_count(prep.max_native_readers);
-  prep_cfg.interrupt_check_interval   = prep.interrupt_check_interval.get();
-  prep_cfg.partial_batch              = scan_manager::partial_batch_options{
-                 .min_fill_percent = prep.partial_batch.min_fill_percent.get(),
-                 .min_residence    = prep.partial_batch.min_residence.get(),
-                 .max_residence    = prep.partial_batch.max_residence.get()};
-  sm_cfg.apply_cache_mode();
 
   // -- operators
   auto const& op                          = user.operator_params;
@@ -682,11 +467,6 @@ try {
   ops.late_materialization_count_defer = op.late_materialization_count_defer.get();
   ops.late_materialization_min_value_compressed =
     op.late_materialization_min_value_compressed.get();
-  ops.fused_scan.diagnostics                   = op.fused_scan_diagnostics.get();
-  ops.fused_scan.max_selectivity               = op.fused_scan_max_selectivity.get();
-  ops.fused_scan.full_route_max_selectivity    = op.fused_scan_full_route_max_selectivity.get();
-  ops.fused_scan.index_walk_max_selectivity    = op.fused_scan_index_walk_max_selectivity.get();
-  ops.fused_scan.max_membership_sources        = op.fused_scan_max_membership_sources.get();
   ops.max_sort_partition_bytes                 = op.max_sort_partition_bytes.get().count();
   ops.max_sort_partition_memory_fraction       = op.max_sort_partition_memory_fraction.get();
   ops.sort_sample_bytes                        = op.sort_sample_bytes.get().count();
@@ -725,8 +505,7 @@ try {
   ops.admission_bytes_per_gpu        = op.admission_bytes_per_gpu.get().count();
   ops.avg_variable_column_bytes      = op.avg_variable_column_bytes.get().count();
   ops.enable_runtime_size_estimation = op.enable_runtime_size_estimation.get();
-  ops.use_hw_decompression           = op.use_hw_decompression.get();
-  // Unset batch sizes are derived from GPU memory when the configuration is resolved.
+  // Unset batch sizes are derived from device memory when the configuration is resolved.
   for (auto const& setting : batch_settings) {
     if (auto const* value = batch_option(op, setting).get_if()) {
       ops.*setting.member = value->count();
@@ -734,33 +513,11 @@ try {
     }
   }
 
-  // -- telemetry and compression
-  auto& telemetry              = settings._telemetry_config;
-  telemetry.enable_quent       = user.telemetry.enable_quent.get();
-  telemetry.enable_nvtx        = user.telemetry.enable_nvtx.get();
-  telemetry.output_directory   = user.telemetry.output_directory.get();
-  telemetry.engine_name        = user.telemetry.engine_name.get();
-  telemetry.nvtx_injection_lib = user.telemetry.nvtx_injection_lib.get();
 
-  auto const& c                             = user.compression;
-  auto& compression                         = settings._compression_config;
-  compression.enable_pin_table_compression  = c.enable_pin_table_compression.get();
-  compression.min_batch_size_bytes          = c.min_batch_size_bytes.get().count();
-  compression.max_compressed_fraction       = c.max_compressed_fraction.get();
-  compression.input_plan_dir                = c.input_plan_dir.get();
-  compression.min_table_device_fraction     = c.min_table_device_fraction.get();
-  compression.enable_spill_compression      = c.enable_spill_compression.get();
-  compression.spill_min_batch_bytes         = c.spill_min_batch_bytes.get().count();
-  compression.spill_max_compressed_fraction = c.spill_max_compressed_fraction.get();
-  compression.spill_encode_reserve_fraction = c.spill_encode_reserve_fraction.get();
-
-  settings._parquet_output_compression = user.output.parquet.compression.get();
-
-  // -- memory spaces listed one by one: all GPU, then host, then disk spaces
+  // -- memory spaces listed one by one: all device, then host, then disk spaces
   for (auto const& space : user.space.gpu) {
     sirius::accel::device_memory_space_config cfg;
     cfg.device_id                  = space.device_id.get();
-    cfg.per_stream_reservation     = space.per_stream_reservation.get();
     cfg.reservation_limit_fraction = space.reservation_limit_fraction.get();
     cfg.downgrade_trigger_fraction = space.downgrade_trigger_fraction.get();
     cfg.downgrade_stop_fraction    = space.downgrade_stop_fraction.get();
@@ -784,7 +541,6 @@ try {
     cfg.disk_id         = space.disk_id.get();
     cfg.mount_paths     = space.mount_path.get();
     cfg.memory_capacity = space.memory_capacity.get().count();
-    cfg.allow_gds       = space.allow_gds.get();
     settings._memory_space_configs.emplace_back(std::move(cfg));
   }
   impl->use_effective_gpu_capacity = settings._memory_space_configs.empty()
@@ -796,10 +552,9 @@ try {
 }
 
 sirius_config create_sirius_config(const config::user_config& user,
-                                   const cucascade::memory::system_topology_info& topology,
-                                   const egress_nic_probe& probe)
+                                   const accel::device_topology& topology)
 {
-  return parsed_sirius_config::from_user_config(user).resolve(topology, probe);
+  return parsed_sirius_config::from_user_config(user).resolve(topology);
 }
 
 config::user_config effective_user_config(const config::user_config& user,
@@ -811,7 +566,7 @@ config::user_config effective_user_config(const config::user_config& user,
   auto const derived = [](auto& option, auto value) {
     if (!option.user_defined()) { option.assign(std::move(value)); }
   };
-  // Affinities lose the CPUs the REST reactors pin to, so the effective lists always apply.
+  // Affinities are narrowed to the startup CPUs, so the effective lists always apply.
   auto const in_effect = [](auto& option, auto value) {
     if (!option.get_if() || *option.get_if() != value) { option.assign(std::move(value)); }
   };
@@ -843,29 +598,6 @@ config::user_config effective_user_config(const config::user_config& user,
   derived(executor.downgrade.num_threads, downgrade.thread_pool.num_threads);
   in_effect(executor.downgrade.cpu_affinity, downgrade.thread_pool.cpu_affinity_list);
 
-  auto const& sm_cfg = resolved.get_scan_manager_config();
-  auto& sm           = executor.scan_manager;
-  derived(sm.num_threads, sm_cfg.thread_pool.num_threads);
-  in_effect(sm.cpu_affinity, sm_cfg.thread_pool.cpu_affinity_list);
-  derived(sm.uring_n_reactors, sm_cfg.uring_n_reactors);
-  derived(sm.rest_n_reactors, sm_cfg.rest_n_reactors);
-  derived(sm.uring.n_max_concurrent_scans, sm_cfg.uring.n_max_concurrent_scans);
-  derived(sm.rest.n_max_concurrent_scans, sm_cfg.rest.n_max_concurrent_scans);
-  derived(sm.rest.max_connections, sm_cfg.rest.max_connections);
-  derived(sm.rest.min_mtu, config::ubytes(sm_cfg.rest.min_mtu));
-
-  // The preparation limits as the scan manager resolves them from its worker count.
-  auto const& prep_cfg = sm_cfg.preparation;
-  auto const prep      = prep_cfg.resolve(sm_cfg.thread_pool.num_threads);
-  auto& prep_options   = sm.preparation;
-  derived(prep_options.max_inflight_metadata_jobs, prep.max_inflight_metadata_jobs);
-  derived(prep_options.max_inflight_dv_jobs, prep.max_inflight_dv_jobs);
-  derived(prep_options.lookahead_batches, prep.lookahead_batches);
-  derived(prep_options.max_control_work, prep.max_control_work);
-  derived(prep_options.drain_quantum, prep.drain_quantum);
-  derived(prep_options.coordinator_workers, prep_cfg.resolved_coordinator_workers());
-  derived(prep_options.native_reader_workers, prep_cfg.resolved_native_workers());
-  derived(prep_options.max_native_readers, prep_cfg.resolved_native_readers());
 
   for (auto const& setting : batch_settings) {
     derived(batch_option(out.operator_params, setting),
@@ -951,145 +683,14 @@ void write_effective_config(const std::filesystem::path& path,
   }
 }
 
-std::optional<cucascade::memory::nic_topology> discover_egress_nic(
-  std::string_view configured_interface)
-{
-  try {
-    if (auto const iface = cucascade::memory::select_egress_interface(configured_interface);
-        iface.has_value()) {
-      return cucascade::memory::discover_nic(*iface);
-    }
-  } catch (...) {
-    // No NIC information: the caller falls back to the CPU-count default.
-  }
-  return std::nullopt;
-}
-
-bool rest_reactors_sized_from_nic(
-  cucascade::memory::kernel_tls_info const& kernel_tls,
-  std::optional<cucascade::memory::nic_topology> const& egress_nic) noexcept
-{
-  return kernel_tls.loaded && egress_nic.has_value() && egress_nic->irqs_steered();
-}
-
-std::size_t rest_reactor_irq_cpus(
-  cucascade::memory::kernel_tls_info const& kernel_tls,
-  std::optional<cucascade::memory::nic_topology> const& egress_nic) noexcept
-{
-  return rest_reactors_sized_from_nic(kernel_tls, egress_nic) ? egress_nic->irq_cpus.size()
-                                                              : std::size_t{0};
-}
-
-std::size_t default_rest_max_connections(cucascade::memory::kernel_tls_info const& kernel_tls,
-                                         std::size_t queue_depth) noexcept
-{
-  constexpr std::size_t kernel_tls_connections = 128;
-  constexpr std::size_t user_tls_connections   = 64;
-  auto const wanted = kernel_tls.loaded ? kernel_tls_connections : user_tls_connections;
-  return std::clamp<std::size_t>(queue_depth / 2, 1, wanted);
-}
-
-std::size_t default_rest_min_mtu(
-  std::optional<cucascade::memory::nic_topology> const& egress_nic) noexcept
-{
-  constexpr int standard_ethernet_mtu = 1500;
-  // The largest min_mtu cuCascade accepts (an IPv4 TCP packet's 65535 bytes plus options); a NIC
-  // reporting more gets no check rather than a configuration that fails to start.
-  constexpr int largest_min_mtu = 65535 + 60 + 12;
-  return egress_nic.has_value() && egress_nic->mtu > standard_ethernet_mtu &&
-             egress_nic->mtu <= largest_min_mtu
-           ? static_cast<std::size_t>(egress_nic->mtu)
-           : std::size_t{0};
-}
-
-namespace {
-// cuCascade's configurator rejects selections the machine cannot serve (more GPUs than it has, an
-// unknown device id, a host fraction without known NUMA memory): a configuration error.
-std::vector<sirius::accel::memory_space_config> build_memory_spaces(
-  cucascade::memory::reservation_manager_configurator const& builder,
-  cucascade::memory::system_topology_info const& topology)
-{
-  try {
-    return builder.build(topology);
-  } catch (const std::bad_alloc&) {
-    throw;
-  } catch (const configuration_input_error&) {
-    throw;
-  } catch (const std::exception& e) {
-    throw configuration_input_error(e.what());
-  }
-}
-}  // namespace
-
-sirius_config parsed_sirius_config::resolve(
-  const cucascade::memory::system_topology_info& hw_topology, const egress_nic_probe& probe) const
+sirius_config parsed_sirius_config::resolve(const accel::device_topology& hw_topology) const
 try {
-  auto settings         = impl_->settings;
-  settings._hw_topology = hw_topology;
-  auto constraints      = cucascade::memory::discover_cpu_constraints();
-  if (!constraints.diagnostic.empty()) SIRIUS_LOG_WARN("CPU placement: {}", constraints.diagnostic);
-  SIRIUS_LOG_INFO("CPU startup boundary: process={} allowed={}",
-                  cucascade::memory::format_cpu_list(constraints.process_cpus),
-                  cucascade::memory::format_cpu_list(constraints.allowed_cpus));
-  settings._scan_manager_config.startup_cpus = std::move(constraints.allowed_cpus);
-  const auto& topo                           = impl_->topo;
-  const auto& gpu_cfg                        = impl_->gpu_cfg;
-  const auto& host_cfg                       = impl_->host_cfg;
-  const auto& disk_cfg                       = impl_->disk_cfg;
+  auto settings          = impl_->settings;
+  settings._hw_topology  = hw_topology;
+  settings._startup_cpus = exec::process_affinity();
   if (settings._memory_space_configs.empty()) {
-    cucascade::memory::reservation_manager_configurator builder;
-    if (std::holds_alternative<size_t>(topo.num_gpus_or_gpu_ids)) {
-      builder.set_number_of_gpus(
-        resolve_num_gpus(std::get<size_t>(topo.num_gpus_or_gpu_ids), hw_topology));
-    } else {
-      const auto& gpu_ids = std::get<std::vector<int>>(topo.num_gpus_or_gpu_ids);
-      builder.set_gpu_ids(gpu_ids);
-    }
-    gpu_cfg.setup_configurator(builder);
-    host_cfg.setup_configurator(builder);
-    disk_cfg.setup_configurator(builder);
-    if (auto bytes = std::get_if<std::uint64_t>(&gpu_cfg.usage_limit)) {
-      // Resolve selected devices through the same configurator before its byte-limit assertion.
-      auto capacity_builder = builder;
-      capacity_builder.set_usage_limit_ratio_per_gpu(1.0);
-      for (auto const& space : build_memory_spaces(capacity_builder, hw_topology)) {
-        if (auto gpu = std::get_if<sirius::accel::device_memory_space_config>(&space);
-            gpu && *bytes > gpu->memory_capacity) {
-          throw configuration_input_error(
-            "sirius.memory.gpu.usage_limit_bytes exceeds the capacity of GPU " +
-            std::to_string(gpu->device_id));
-        }
-      }
-    }
-    settings._memory_space_configs = build_memory_spaces(builder, hw_topology);
-    for (auto& space : settings._memory_space_configs) {
-      auto* host = std::get_if<sirius::accel::host_memory_space_config>(&space);
-      if (!host) { continue; }
-      if (host_cfg.initial_number_pools.has_value()) {
-        host->initial_number_pools = *host_cfg.initial_number_pools;
-        continue;
-      }
-      auto const* node = hw_topology.find_numa_node(host->numa_id);
-      if (!node || node->memory_capacity == 0 || node->is_device_memory) {
-        throw configuration_input_error(
-          "memory.host: default initial pool sizing requires host RAM capacity for NUMA node " +
-          std::to_string(host->numa_id) + "; set initial_number_pools explicitly");
-      }
-      // Match the allocator's per-block alignment, then round the 10% target down to
-      // whole pools without exceeding the configured host capacity.
-      constexpr auto alignment = alignof(std::max_align_t);
-      constexpr auto max_size  = std::numeric_limits<std::size_t>::max();
-      if (host->block_size == 0 || host->pool_size == 0 ||
-          host->block_size > max_size - (alignment - 1)) {
-        throw configuration_input_error("memory.host: invalid block_size or pool_size");
-      }
-      auto const aligned_block_size = (host->block_size + alignment - 1) / alignment * alignment;
-      if (host->pool_size > max_size / aligned_block_size) {
-        throw configuration_input_error("memory.host: pool size in bytes overflows");
-      }
-      host->initial_number_pools = std::min(node->memory_capacity / 10, host->memory_capacity) /
-                                   (aligned_block_size * host->pool_size);
-    }
+    settings._memory_space_configs = build_memory_spaces(
+      impl_->topo, impl_->gpu_cfg, impl_->host_cfg, impl_->disk_cfg, hw_topology);
   }
 
   const auto defaults =
@@ -1112,24 +713,15 @@ try {
     settings._operator_params.max_build_hash_table_bytes =
       sirius::memory::saturating_mul(8, settings._operator_params.hash_partition_bytes);
   }
-  // Pool widths depend on configured GPU executors, not the per-query GPU subset.
-  auto const gpu_count = static_cast<std::size_t>(std::count_if(
+  // Pool widths depend on configured device executors, not the per-query device subset.
+  auto const device_count = static_cast<std::size_t>(std::count_if(
     settings._memory_space_configs.begin(),
     settings._memory_space_configs.end(),
     [](auto const& space) {
       return std::holds_alternative<sirius::accel::device_memory_space_config>(space);
     }));
-  auto const& named    = impl_->explicit_threads;
-  // The egress NIC is looked up once, and only when a value derived from it is unnamed: the REST
-  // reactor count (which loaded kernel TLS must also allow) or rest.min_mtu.
-  std::optional<cucascade::memory::nic_topology> egress_nic;
-  if ((!named.rest && hw_topology.kernel_tls.loaded) || !impl_->explicit_rest_min_mtu) {
-    egress_nic = probe(settings._scan_manager_config.rest.interface);
-  }
-  auto const nic_irq_cpus =
-    named.rest ? std::size_t{0} : rest_reactor_irq_cpus(hw_topology.kernel_tls, egress_nic);
-  auto const threads = exec::derive_thread_defaults(
-    std::thread::hardware_concurrency(), gpu_count, hw_topology.kernel_tls.loaded, nic_irq_cpus);
+  auto const& named  = impl_->explicit_threads;
+  auto const threads = exec::derive_thread_defaults(std::thread::hardware_concurrency(), device_count);
   if (!named.pipeline) { settings._gpu_pipeline_executor_config.num_threads = threads.pipeline; }
   if (!named.task_creator) {
     settings._task_creator_config.thread_pool.num_threads = threads.task_creator;
@@ -1137,28 +729,7 @@ try {
   if (!named.downgrade) {
     settings._downgrade_executor_config.thread_pool.num_threads = threads.downgrade;
   }
-  if (!named.scan_manager) {
-    settings._scan_manager_config.thread_pool.num_threads = threads.scan_manager;
-  }
-  if (!named.uring) { settings._scan_manager_config.uring_n_reactors = threads.uring_reactors; }
-  if (!named.rest) { settings._scan_manager_config.rest_n_reactors = threads.rest_reactors; }
-  if (!impl_->explicit_rest_min_mtu) {
-    settings._scan_manager_config.rest.min_mtu = default_rest_min_mtu(egress_nic);
-  }
-  if (!impl_->explicit_rest_max_connections) {
-    auto& rest           = settings._scan_manager_config.rest;
-    rest.max_connections = default_rest_max_connections(hw_topology.kernel_tls, rest.queue_depth);
-  }
-  // With the derived values in place, the REST settings pass cuCascade's own check.
-  if (auto error = rest_config_error(settings._scan_manager_config.rest,
-                                     "sirius.executor.scan_manager.rest")) {
-    throw configuration_input_error(*error);
-  }
-  if (auto error =
-        rest_fan_out_error(settings._scan_manager_config, "sirius.executor.scan_manager.rest")) {
-    throw configuration_input_error(*error);
-  }
-  settings.finalize_derived_config();
+  settings.restrict_pool_affinity();
   return settings;
 } catch (const std::bad_alloc&) {
   throw;
@@ -1170,167 +741,28 @@ try {
   throw std::runtime_error(impl_->source_path.string() + ": " + e.what());
 }
 
-void sirius_config::finalize_derived_config()
+void sirius_config::restrict_pool_affinity()
 {
-  // The opportunistic strategy schedules against what the executor can run,
-  // not what the device can queue, so it needs the pipeline pool's width.
-  _scan_manager_config.pipeline_width =
-    static_cast<std::size_t>(std::max(1, _gpu_pipeline_executor_config.num_threads));
-  derive_rest_scan_budget();
-  derive_uring_scan_budget();
-  reserve_rest_reactor_cpus();
-  _scan_manager_config.worker_startup_cpus = get_worker_startup_cpus();
-}
-
-std::vector<int> reserve_cpus_for_rest_reactors(
-  scan_manager::scan_manager_config const& scan_manager,
-  rest_reactor_cpu_planner const& plan,
-  std::vector<int> const& allowed,
-  std::span<exec::thread_pool_config* const> pools)
-{
-  if (!scan_manager.reserve_rest_reactor_cpus) { return {}; }
-  std::vector<int> reactor_cpus;
-  try {
-    reactor_cpus = plan(scan_manager.rest_n_reactors, scan_manager.rest);
-  } catch (const std::exception& e) {
-    SIRIUS_LOG_WARN(
-      "sirius_config: cannot plan the REST reactor CPUs ({}); thread pools keep "
-      "their affinity",
-      e.what());
-    return {};
-  }
-  if (reactor_cpus.empty()) { return {}; }
-  std::ranges::sort(reactor_cpus);
-
-  auto const without_reactors = [&](std::vector<int> const& cpus) {
-    std::vector<int> kept;
-    for (int const cpu : cpus) {
-      if (!std::binary_search(reactor_cpus.begin(), reactor_cpus.end(), cpu)) {
-        kept.push_back(cpu);
-      }
-    }
-    return kept;
-  };
-  auto const pool_cpus = without_reactors(allowed);
-  if (pool_cpus.empty()) {
-    SIRIUS_LOG_WARN(
-      "sirius_config: the REST reactors would take every allowed CPU ({}); thread "
-      "pools keep their affinity",
-      cucascade::memory::format_cpu_list(allowed));
-    return {};
-  }
-  for (auto* pool : pools) {
-    auto kept =
-      without_reactors(pool->cpu_affinity_list.empty() ? allowed : pool->cpu_affinity_list);
-    // A pool configured onto reactor CPUs only keeps its configuration rather than losing all
-    // its CPUs.
-    if (!kept.empty()) { pool->cpu_affinity_list = std::move(kept); }
-  }
-  SIRIUS_LOG_INFO(
-    "sirius_config: REST reactors pin to CPUs {}; Sirius thread pools restricted to CPUs {}",
-    cucascade::memory::format_cpu_list(reactor_cpus),
-    cucascade::memory::format_cpu_list(pool_cpus));
-  return reactor_cpus;
-}
-
-std::vector<int> sirius_config::get_worker_startup_cpus() const
-{
-  auto cpus = get_startup_cpus();
-  std::erase_if(cpus, [&](int cpu) {
-    return std::binary_search(_rest_reactor_cpus.begin(), _rest_reactor_cpus.end(), cpu);
-  });
-  return cpus.empty() ? get_startup_cpus() : cpus;
-}
-
-void sirius_config::reserve_rest_reactor_cpus()
-{
-  // Pinned REST reactors share their CPUs with the NIC's interrupt handling (they are pinned to
-  // the steered IRQ CPUs).  Every other Sirius thread placed there competes with both, so the
-  // pools are restricted to the remaining CPUs.  The REST pool is built lazily, after the pools,
-  // so the CPUs come from cuCascade's planning rather than from the pool.
+  if (_startup_cpus.empty()) { _startup_cpus = exec::process_affinity(); }
   exec::thread_pool_config* const pools[] = {&_gpu_pipeline_executor_config,
-                                             &_scan_manager_config.thread_pool,
                                              &_task_creator_config.thread_pool,
                                              &_downgrade_executor_config.thread_pool};
-  if (_scan_manager_config.startup_cpus.empty())
-    _scan_manager_config.startup_cpus = cucascade::memory::discover_cpu_constraints().allowed_cpus;
-  auto const& allowed = _scan_manager_config.startup_cpus;
   // Explicit pool affinity may narrow the process boundary, never expand it.
   for (auto* pool : pools) {
-    auto cpus = pool->cpu_affinity_list.empty()
-                  ? allowed
-                  : cucascade::memory::intersect_cpu_affinity(pool->cpu_affinity_list, allowed);
-    if (cpus.empty())
+    if (pool->cpu_affinity_list.empty()) {
+      pool->cpu_affinity_list = _startup_cpus;
+      continue;
+    }
+    std::vector<int> cpus;
+    std::ranges::copy_if(pool->cpu_affinity_list, std::back_inserter(cpus), [&](int cpu) {
+      return std::ranges::find(_startup_cpus, cpu) != _startup_cpus.end();
+    });
+    if (cpus.empty()) {
       throw configuration_input_error(
         "thread pool affinity has no CPUs within the process boundary");
+    }
     pool->cpu_affinity_list = std::move(cpus);
   }
-  if (!_scan_manager_config.reserve_rest_reactor_cpus) {
-    _rest_reactor_cpus.clear();
-    return;
-  }
-  exec::thread_util::scoped_thread_affinity affinity(allowed);
-  _rest_reactor_cpus = reserve_cpus_for_rest_reactors(
-    _scan_manager_config, cucascade::io::rest::planned_reactor_cpus, allowed, pools);
-}
-
-void sirius_config::derive_rest_scan_budget()
-{
-  // An object-store read is latency-bound, not bandwidth-bound: a ranged GET
-  // spends most of its life waiting for the first byte.  At one outstanding scan
-  // per pipeline thread the readahead has no lead — every split a thread picks
-  // up is the split whose prefetch only just started, so the read blocks on it.
-  // Several splits per thread give the prefetch time to land.  Local disk has no
-  // such round trip to hide, so its budget is derived separately
-  // (derive_uring_scan_budget).
-  //
-  // Only the untouched default is replaced, so an explicit
-  // rest.n_max_concurrent_scans in the config still wins.  The derived budget is
-  // 2x the configured pipeline pool size, floored at 8 so a small pool still
-  // keeps enough ranged GETs in flight to cover the link's round-trip latency.
-  constexpr std::size_t scans_per_thread = 2;
-  constexpr std::size_t min_rest_scans   = 8;
-  if (_scan_manager_config.rest.n_max_concurrent_scans_explicit) { return; }
-
-  auto const derived =
-    std::max(min_rest_scans,
-             static_cast<std::size_t>(std::max(1, _gpu_pipeline_executor_config.num_threads)) *
-               scans_per_thread);
-  if (derived == _scan_manager_config.rest.n_max_concurrent_scans) { return; }
-
-  SIRIUS_LOG_INFO(
-    "sirius_config: rest.n_max_concurrent_scans defaulted to max({}, {}x the configured pipeline "
-    "pool size) = {}, replacing the built-in default of {}",
-    min_rest_scans,
-    scans_per_thread,
-    derived,
-    _scan_manager_config.rest.n_max_concurrent_scans);
-  _scan_manager_config.rest.n_max_concurrent_scans = derived;
-}
-
-void sirius_config::derive_uring_scan_budget()
-{
-  // One scan per pipeline thread.  The opportunistic readahead issues only while
-  // a pipeline thread is off computing rather than reading, so the scans it can
-  // usefully keep in flight are bounded by the pool's width; publishing that
-  // width keeps the backend's budget in step with what the strategy schedules
-  // against (and is the budget an `eager` override would run with).
-  //
-  // Only the untouched default is replaced, so an explicit
-  // uring.n_max_concurrent_scans in the config still wins, an explicit 0 (which
-  // keeps the local readahead off) included.
-  if (_scan_manager_config.uring.n_max_concurrent_scans_explicit) { return; }
-
-  auto const derived =
-    static_cast<std::size_t>(std::max(1, _gpu_pipeline_executor_config.num_threads));
-  if (derived == _scan_manager_config.uring.n_max_concurrent_scans) { return; }
-
-  SIRIUS_LOG_INFO(
-    "sirius_config: uring.n_max_concurrent_scans defaulted to the configured pipeline pool size = "
-    "{}, replacing the built-in default of {}",
-    derived,
-    _scan_manager_config.uring.n_max_concurrent_scans);
-  _scan_manager_config.uring.n_max_concurrent_scans = derived;
 }
 
 const std::vector<sirius::accel::memory_space_config>& sirius_config::get_memory_space_configs()
@@ -1352,21 +784,6 @@ const exec::downgrade_executor_config& sirius_config::get_downgrade_executor_con
 const creator::task_creator_config& sirius_config::get_task_creator_config() const noexcept
 {
   return _task_creator_config;
-}
-
-const scan_manager::scan_manager_config& sirius_config::get_scan_manager_config() const noexcept
-{
-  return _scan_manager_config;
-}
-
-void sirius_config::set_scan_manager_config(scan_manager::scan_manager_config config) noexcept
-{
-  _scan_manager_config = std::move(config);
-}
-
-void sirius_config::set_object_store_config(cucascade::io::object_store_config config) noexcept
-{
-  _scan_manager_config.object_store = std::move(config);
 }
 
 }  // namespace sirius

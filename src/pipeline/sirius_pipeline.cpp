@@ -21,7 +21,6 @@
 #include "log/logging.hpp"
 #include "pipeline/sirius_meta_pipeline.hpp"
 #include "sirius/exception.hpp"
-#include "telemetry/nvtx.hpp"
 
 #include <algorithm>
 #include <format>
@@ -388,12 +387,6 @@ void sirius_pipeline::update_pipeline_status(bool original_pipeline)
     // A failed finalize is final: the pipeline stays unfinished and is not finalized again.
     if (_finalize_error) return;
 
-    auto end_nvtx_range_if_finished = [this]() {
-      if (pipeline_finished.load() && _nvtx_range_started.load()) {
-        nvtxDomainRangeEnd(nvtx3::domain::get<sirius::nvtx_domain>(), _nvtx_pipeline_range_id);
-      }
-    };
-
     // Skip if already finished — avoids redundant re-evaluation and re-notification.
     if (pipeline_finished.load()) {
       should_notify = true;
@@ -425,21 +418,15 @@ void sirius_pipeline::update_pipeline_status(bool original_pipeline)
             // The pipeline stays unfinished, so no downstream pipeline treats its input as
             // complete and the query cannot be reported successful. The caller reports the error.
             _finalize_error = std::current_exception();
-            if (_nvtx_range_started.load()) {
-              nvtxDomainRangeEnd(nvtx3::domain::get<sirius::nvtx_domain>(),
-                                 _nvtx_pipeline_range_id);
-            }
             throw;
           }
           // Published only after the operators are finalized: readers take this flag without the
           // lock, and a downstream pipeline may finish the query as soon as it is set.
           pipeline_finished.store(true);
-          just_closed = true;
-          end_nvtx_range_if_finished();
+          just_closed   = true;
           should_notify = true;
         }
       }
-      if (!pipeline_finished.load()) { end_nvtx_range_if_finished(); }
     }
 
     // Signal from the transition so non-epilogue finish paths cannot strand execute() (#1486).
@@ -470,21 +457,6 @@ void sirius_pipeline::update_pipeline_status(bool original_pipeline)
 void sirius_pipeline::mark_task_created()
 {
   tasks_created++;
-  // Start a process-wide NVTX range on the very first task created for this pipeline
-  bool expected = false;
-  if (_nvtx_range_started.compare_exchange_strong(expected, true)) {
-    nvtxEventAttributes_t attr{};
-    attr.version       = NVTX_VERSION;
-    attr.size          = NVTX_EVENT_ATTRIB_STRUCT_SIZE;
-    attr.messageType   = NVTX_MESSAGE_TYPE_ASCII;
-    auto label         = std::format("Pipeline {}: {} -> {}",
-                             pipeline_id,
-                             source ? source->get_name() : "?",
-                             sink ? sink->get_name() : "?");
-    attr.message.ascii = label.c_str();
-    _nvtx_pipeline_range_id =
-      nvtxDomainRangeStartEx(nvtx3::domain::get<sirius::nvtx_domain>(), &attr);
-  }
 }
 
 void sirius_pipeline::mark_task_completed()

@@ -16,14 +16,9 @@
 
 #pragma once
 
+#include "accel/memory_reservation.hpp"
 #include "exec/query_lifecycle_registry.hpp"
 #include "helper/helper.hpp"
-
-#include <cudf/utilities/default_stream.hpp>
-
-#include <cuda/stream>
-
-#include "accel/memory_reservation.hpp"
 
 #include <cstdint>
 #include <memory>

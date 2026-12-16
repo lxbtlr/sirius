@@ -26,11 +26,18 @@
 namespace duckdb {
 class ClientContext;
 }
-namespace sirius::op::scan {
-struct test_injections;
-}
 namespace sirius::transparent {
-std::shared_ptr<op::scan::test_injections const> latch_replay_injections(duckdb::ClientContext&);
+/// Fault injections for tests, read from test-only settings when SIRIUS_ENABLE_TEST_OPTIONS=1.
+struct test_injections {
+  uint64_t gpu_task_oom              = 0;
+  uint64_t gpu_task_retry_limit      = 100;
+  uint64_t gpu_task_retry_backoff_ms = 50;
+  std::optional<bool> override_read_only;
+  bool transaction_mismatch    = false;
+  bool interrupt_before_replay = false;
+  bool non_rollbackable_state  = false;
+};
+std::shared_ptr<test_injections const> latch_replay_injections(duckdb::ClientContext&);
 enum class late_failure_condition : uint8_t {
   not_read_only,
   transaction_invalid,

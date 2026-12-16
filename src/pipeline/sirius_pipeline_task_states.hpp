@@ -30,9 +30,6 @@
 #include <utility>
 
 namespace sirius {
-namespace telemetry {
-class telemetry_context;
-}  // namespace telemetry
 
 namespace pipeline {
 
@@ -70,22 +67,13 @@ class sirius_pipeline_task_global_state : public sirius::parallel::itask_global_
    * @brief Construct a new sirius_pipeline_task_global_state object
    *
    * @param pipeline Shared pointer to the GPU pipeline to execute
-   * @param telemetry_context SiriusContext-wide telemetry context for task events
    * @param host_staging_space Optional manager-owned HOST space, retained through task retirement
    */
   explicit sirius_pipeline_task_global_state(
     std::shared_ptr<sirius_pipeline> pipeline,
-    std::shared_ptr<const telemetry::telemetry_context> telemetry_context,
     sirius::accel::memory_space const* host_staging_space = nullptr)
+    : _host_staging_space(host_staging_space), _pipeline(std::move(pipeline))
   {
-    // TODO(dhruv9vats): the pipeline must to valid at construction; fix tests that break
-    // this contract.
-    // if (not pipeline) { throw std::invalid_argument("pipeline must be valid"); }
-
-    if (not telemetry_context) { throw std::invalid_argument("telemetry_context must be valid"); }
-    _host_staging_space = host_staging_space;
-    _pipeline           = std::move(pipeline);
-    _telemetry_context  = std::move(telemetry_context);
   }
 
   [[nodiscard]] sirius::accel::memory_space const* get_host_staging_space() const noexcept
@@ -103,11 +91,6 @@ class sirius_pipeline_task_global_state : public sirius::parallel::itask_global_
   }
 
   void set_pipeline(std::shared_ptr<sirius_pipeline> pipeline) { _pipeline = std::move(pipeline); }
-
-  [[nodiscard]] const telemetry::telemetry_context& get_telemetry_context() const noexcept
-  {
-    return *_telemetry_context;
-  }
 
   /**
    * @brief Get the memory history for this pipeline's tasks.
@@ -188,8 +171,6 @@ class sirius_pipeline_task_global_state : public sirius::parallel::itask_global_
   pipeline_memory_history _detached_memory_history;
   std::optional<int> _preferred_device_id;  ///< Pipeline-level preferred GPU device
   exec::queue_priority _priority{0};        ///< Pipeline-level scheduling priority
-  std::shared_ptr<const telemetry::telemetry_context>
-    _telemetry_context;  ///< SiriusContext telemetry
   /// The owning query's completion handler; see get_completion_handler().
   std::shared_ptr<completion_handler> _completion_handler;
 };

@@ -18,7 +18,6 @@
 
 #include "data/data_batch_utils.hpp"
 #include "sirius/exception.hpp"
-#include "telemetry/nvtx.hpp"
 
 #include <cudf/copying.hpp>
 
@@ -142,7 +141,6 @@ void sirius_physical_unordered_streaming_limit::update_exhaustion()
 std::unique_ptr<operator_data> sirius_physical_unordered_streaming_limit::execute(
   const operator_data& input_data)
 {
-  nvtx_scoped_range nvtx_range{"sirius_physical_unordered_streaming_limit::execute"};
   if (limit_val.Type() != duckdb::LimitNodeType::CONSTANT_VALUE ||
       (offset_val.Type() != duckdb::LimitNodeType::CONSTANT_VALUE &&
        offset_val.Type() != duckdb::LimitNodeType::UNSET)) {
@@ -291,7 +289,6 @@ std::unique_ptr<operator_data> sirius_physical_streaming_limit::get_next_task_in
 std::unique_ptr<operator_data> sirius_physical_streaming_limit::execute(
   const operator_data& input_data)
 {
-  nvtx_scoped_range nvtx_range{"sirius_physical_streaming_limit::execute"};
   auto const& input = dynamic_cast<const limiting_operator_data&>(input_data);
   return execute_slice(
     input, input.slice_begin, input.slice_count, input.get_position(), *this);

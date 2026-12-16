@@ -47,7 +47,7 @@
 #include "io/s3/duckdb_secret_config.hpp"
 #include "log/logging.hpp"
 #include "memory/runtime_stream_pool.hpp"
-#include "op/aggregate/aggregate_op_util.hpp"
+#include "op/aggregate/aggregate_plan.hpp"
 #include "op/dynamic_filter/sirius_physical_build_filter.hpp"
 #include "op/partition/consumer_partition_policy.hpp"
 #include "op/scan/duckdb_native_gpu_ingestible.hpp"
@@ -1447,7 +1447,7 @@ plan_lineage collect_semantic_lineage(op::sirius_physical_operator& node,
     auto& aggregate = node.Cast<op::sirius_physical_grouped_aggregate>();
     for (auto index : aggregate.group_idx)
       if (index >= 0) mark_semantic(lineage_at(children[0], index));
-    for (auto index : aggregate.cudf_aggregate_idx)
+    for (auto index : aggregate.aggregate_input_idx)
       if (index >= 0) mark_semantic(lineage_at(children[0], index));
     // FIRST carries its inputs and order keys through cuDF gathers and concatenation.
     for (auto index : op::make_carried_block_layout(aggregate.aggregate_slots).inputs)

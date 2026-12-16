@@ -22,7 +22,6 @@
 #include "pipeline/sirius_pipeline.hpp"
 #include "sirius/exception.hpp"
 
-#include <nvtx3/nvtx3.hpp>
 
 #include <ranges>
 
@@ -95,7 +94,6 @@ sirius_physical_union::get_sources() const
 
 std::unique_ptr<operator_data> sirius_physical_union::execute(const operator_data& input_data)
 {
-  nvtx3::scoped_range nvtx_range{"sirius_physical_union::execute"};
   // get_next_task_input_data already popped the batch; forward it as the owned batch (idle at
   // park), carrying no read lock -- the consumer takes its own.
   const auto* pipelineable = dynamic_cast<const pipelineable_operator_data*>(&input_data);

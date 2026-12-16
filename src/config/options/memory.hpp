@@ -64,7 +64,7 @@ struct gpu_memory_options : block_base<gpu_memory_options> {
   }
 };
 
-/// `sirius.memory.host`: one pinned host memory space per NUMA node.
+/// `sirius.memory.host`: one host memory space per NUMA node.
 struct host_memory_options : block_base<host_memory_options> {
   /// Each space's capacity: absolute bytes, or a fraction of its NUMA node's memory.
   config_option<ubytes, double> capacity = option<ubytes>("capacity_bytes")
@@ -73,7 +73,7 @@ struct host_memory_options : block_base<host_memory_options> {
                                              .validate(positive_fraction{})
                                              .fallback(0.9)
                                              .mark_production()
-                                             .describe("pinned host memory capacity per NUMA node")
+                                             .describe("host memory capacity per NUMA node")
                                              .build();
 
   config_option<ubytes, double> reservation_limit =
@@ -104,19 +104,19 @@ struct host_memory_options : block_base<host_memory_options> {
                                        .validate(positive<ubytes>{})
                                        .fallback(ubytes(sirius::accel::default_block_size))
                                        .mark_production()
-                                       .describe("allocation block size of the pinned host pools")
+                                       .describe("allocation block size of the host pools")
                                        .build();
   config_option<std::size_t> pool_size = option<std::size_t>("pool_size")
                                            .validate(positive<std::size_t>{})
                                            .fallback(sirius::accel::default_pool_size)
                                            .mark_production()
-                                           .describe("allocation blocks per pinned host pool")
+                                           .describe("allocation blocks per host pool")
                                            .build();
   /// Unset: sized from the NUMA node's memory when the configuration is resolved.
   config_option<std::size_t> initial_number_pools =
     option<std::size_t>("initial_number_pools")
       .mark_production()
-      .describe("pinned host pools pre-allocated at startup")
+      .describe("host pools pre-allocated at startup")
       .build();
 
   auto fields()
@@ -156,13 +156,7 @@ struct disk_memory_options : block_base<disk_memory_options> {
                                                      .mark_production()
                                                      .describe("directory for disk spill files")
                                                      .build();
-  /// false: the spill files are always read and written through io_uring.
-  config_option<bool> allow_gds = option<bool>("allow_gds")
-                                    .fallback(true)
-                                    .describe("let spills use GPUDirect Storage where it is served")
-                                    .build();
-
-  auto fields() { return field_list(disk_id, capacity_bytes, downgrade_root_dirs, allow_gds); }
+  auto fields() { return field_list(disk_id, capacity_bytes, downgrade_root_dirs); }
 };
 
 /// `sirius.memory`: memory spaces described per tier. Mutually exclusive with non-empty

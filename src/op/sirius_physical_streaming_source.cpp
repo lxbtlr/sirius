@@ -21,7 +21,6 @@
 #include "memory/size_arithmetic.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "sirius/exception.hpp"
-#include "transparent/read_view_registry.hpp"
 
 #include "accel/data_batch.hpp"
 
@@ -38,13 +37,9 @@ sirius_physical_streaming_source::sirius_physical_streaming_source(
   duckdb::vector<sirius::logical_type> types,
   std::size_t estimated_cardinality,
   std::shared_ptr<sirius::accel::data_repository> input_repository,
-  std::set<exec::sender_id_t> expected_senders,
-  std::shared_ptr<sirius::transparent::read_view_registry> read_views,
-  scan::scan_contract_id contract_id)
+  std::set<exec::sender_id_t> expected_senders)
   : sirius_physical_operator(
-      SiriusPhysicalOperatorType::STREAMING_SOURCE, std::move(types), estimated_cardinality),
-    _read_views(std::move(read_views)),
-    _contract_id(contract_id)
+      SiriusPhysicalOperatorType::STREAMING_SOURCE, std::move(types), estimated_cardinality)
 {
   if (!input_repository) {
     throw sirius::invalid_input_exception(
@@ -52,14 +47,6 @@ sirius_physical_streaming_source::sirius_physical_streaming_source(
   }
   _input =
     std::make_shared<exec::batch_stream>(std::move(input_repository), std::move(expected_senders));
-}
-
-scan::bound_table_scan const& sirius_physical_streaming_source::scan_contract() const
-{
-  if (!_read_views || _contract_id == 0) {
-    throw sirius::internal_exception("streaming source has no bound scan contract");
-  }
-  return scan::contract_of(*_read_views, _contract_id);
 }
 
 std::optional<std::uint64_t> sirius_physical_streaming_source::closed_input_bytes() const

@@ -3,7 +3,6 @@
 
 #include "config/block.hpp"
 #include "config/option.hpp"
-#include "config/options/scan_manager.hpp"
 #include "config/size.hpp"
 #include "config/validators.hpp"
 #include "exec/config.hpp"
@@ -21,7 +20,7 @@ inline const exec::downgrade_executor_config& downgrade_defaults()
 }
 }  // namespace detail
 
-/// `sirius.executor.task_creator`: the threads that turn ready inputs into GPU tasks.
+/// `sirius.executor.task_creator`: the threads that turn ready inputs into pipeline tasks.
 struct task_creator_options : block_base<task_creator_options> {
   /// Unset: the resolver's fixed default.
   config_option<int> num_threads = option<int>("num_threads")
@@ -94,14 +93,12 @@ struct downgrade_options : block_base<downgrade_options> {
 /// `sirius.executor`: the engine's thread pools and the scan manager.
 struct executor_options : block_base<executor_options> {
   task_creator_options task_creator;
-  scan_manager_options scan_manager;
   pipeline_options pipeline;
   downgrade_options downgrade;
 
   auto fields()
   {
     return field_list(sub("task_creator", task_creator),
-                      sub("scan_manager", scan_manager),
                       sub("pipeline", pipeline),
                       sub("downgrade", downgrade));
   }

@@ -28,7 +28,6 @@
 #include "memory/numa_affinity.hpp"
 #include "memory/resident_gpu_placement.hpp"
 #include "accel/reservation_manager.hpp"
-#include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "pipeline/completion_handler.hpp"
 #include "pipeline/sirius_pipeline.hpp"
@@ -67,10 +66,6 @@ using cucascade::memory::topology_index;
 
 namespace sirius::parallel {
 class itask;
-}
-
-namespace sirius::telemetry {
-class telemetry_context;
 }
 
 namespace sirius::creator {
@@ -163,9 +158,8 @@ class task_creator {
   /// \brief The GPU subset @p query_id was admitted onto, or empty if unknown / never narrowed.
   [[nodiscard]] std::vector<int> get_active_gpu_ids(sirius::query_id_t query_id) const;
 
-  /// Call once when the execution window opens. Retains the non-null telemetry handle until reset.
-  void register_query(sirius::query_id_t query_id,
-                      std::shared_ptr<const telemetry::telemetry_context> telemetry_context);
+  /// Call once when the execution window opens.
+  void register_query(sirius::query_id_t query_id);
 
   /// \brief sets pipeline executor reference
   void set_task_scheduler(sirius::pipeline::task_scheduler& task_scheduler);
@@ -259,8 +253,6 @@ class task_creator {
   /// occupying). Only fulfills the completion future; retire_query_work(query_id), called by the
   /// query thread once it observes the error, does the actual draining.
   void report_fatal_error(sirius::query_id_t query_id, std::exception_ptr error);
-  void report_fatal_error(sirius::query_id_t query_id,
-                          scan_manager::preparation_failure const& error);
 
   /**
    * @brief Get the next task id.
@@ -374,7 +366,6 @@ class task_creator {
     std::unordered_map<size_t, std::shared_ptr<pipeline::sirius_pipeline_task_global_state>>
       global_states;
 
-    std::shared_ptr<const telemetry::telemetry_context> telemetry_context;
 
     //! This query's completion signal, for the creation-failure path (which has this state in
     //! scope but no task). Same handler every pipeline's global state carries.

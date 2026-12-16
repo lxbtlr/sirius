@@ -54,9 +54,10 @@ host_block_pool::~host_block_pool() = default;
 
 void host_block_pool::add_slab()
 {
-  // Blocks are 8-byte aligned (new[] of std::byte aligns to max_align_t) and block_size is a
-  // multiple of 8 in every configuration Sirius uses.
-  auto slab = std::make_unique<std::byte[]>(_block_size * _blocks_per_slab);
+  // Default-initialized, so pages are committed on first use rather than zeroed here. Blocks are
+  // 8-byte aligned (new[] of std::byte aligns to max_align_t) and block_size is a multiple of 8
+  // in every configuration Sirius uses.
+  auto slab = std::unique_ptr<std::byte[]>(new std::byte[_block_size * _blocks_per_slab]);
   _free.reserve((_slabs.size() + 1) * _blocks_per_slab);
   for (std::size_t i = 0; i < _blocks_per_slab; ++i) {
     _free.push_back(slab.get() + i * _block_size);

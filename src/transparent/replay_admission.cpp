@@ -17,9 +17,7 @@
 #include "transparent/replay_admission.hpp"
 
 #include "log/logging.hpp"
-#include "op/scan/table_scan/scan_contract.hpp"
 
-#include <cucascade/io/io_errors.hpp>
 #include <duckdb/common/exception.hpp>
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/transaction/meta_transaction.hpp>
@@ -41,18 +39,15 @@ late_failure_trace::~late_failure_trace() noexcept
   }
 }
 
-std::shared_ptr<op::scan::test_injections const> latch_replay_injections(
+std::shared_ptr<test_injections const> latch_replay_injections(
   duckdb::ClientContext& context)
 {
   auto const* enabled = std::getenv("SIRIUS_ENABLE_TEST_OPTIONS");
   if (!enabled || std::string_view(enabled) != "1") return {};
-  auto result = std::make_shared<op::scan::test_injections>();
+  auto result = std::make_shared<test_injections>();
   duckdb::Value value;
   if (context.TryGetCurrentSetting("sirius_test_inject_gpu_task_oom", value) && !value.IsNull())
     result->gpu_task_oom = value.GetValue<uint64_t>();
-  if (context.TryGetCurrentSetting("sirius_test_inject_gpu_task_launch_error", value) &&
-      !value.IsNull())
-    result->gpu_task_launch_error = value.GetValue<uint64_t>();
   if (context.TryGetCurrentSetting("sirius_test_gpu_task_retry_limit", value) && !value.IsNull())
     result->gpu_task_retry_limit = value.GetValue<uint64_t>();
   if (context.TryGetCurrentSetting("sirius_test_gpu_task_retry_backoff_ms", value) &&
@@ -68,10 +63,6 @@ std::shared_ptr<op::scan::test_injections const> latch_replay_injections(
   if (context.TryGetCurrentSetting("sirius_test_inject_non_rollbackable_state", value) &&
       !value.IsNull())
     result->non_rollbackable_state = value.GetValue<bool>();
-  if (context.TryGetCurrentSetting("sirius_test_hold_footer_index", value) && !value.IsNull())
-    result->hold_footer_index = value.GetValue<uint64_t>();
-  if (context.TryGetCurrentSetting("sirius_test_hold_published_batch", value) && !value.IsNull())
-    result->hold_published_batch = value.GetValue<bool>();
   return result;
 }
 
@@ -104,18 +95,8 @@ failure_cause classify_failure(std::exception_ptr error, late_failure_cause fall
     return {e.cause, e.what(), e.reason};
   } catch (arrow_schema_drift_error const& e) {
     return {late_failure_cause::physical_input, e.what(), kArrowSchemaDrift};
-  } catch (op::scan::unsupported_physical_input const& e) {
-    return {late_failure_cause::physical_input, e.what()};
-  } catch (op::scan::certificate_incomplete const& e) {
-    return {late_failure_cause::certificate, e.what()};
-  } catch (cucascade::io::descriptor_mismatch_error const& e) {
-    return {late_failure_cause::reader_io, e.what()};
   } catch (duckdb::IOException const& e) {
     return {late_failure_cause::reader_io, e.what()};
-  } catch (cucascade::io::credential_error const& e) {
-    return {late_failure_cause::reader_io, e.what()};
-  } catch (cucascade::io::object_changed_error const& e) {
-    return {late_failure_cause::object_changed, e.what()};
   } catch (std::bad_alloc const& e) {
     const auto cause = fallback == late_failure_cause::oom_exhausted
                          ? fallback

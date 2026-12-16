@@ -22,7 +22,6 @@
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "expression/ast/order_modifier.hpp"
-#include "op/scan/table_scan/scan_contract.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "planner/delim_cte_proof.hpp"
 
@@ -38,9 +37,6 @@
 namespace sirius::op {
 class sirius_physical_table_scan;
 }  // namespace sirius::op
-namespace sirius::transparent {
-class read_view_registry;
-}
 
 namespace duckdb {
 class ClientContext;
@@ -90,47 +86,6 @@ std::size_t rewrite_correlated_inequality_exists(duckdb::ClientContext& context,
                                                  duckdb::unique_ptr<duckdb::LogicalOperator>& plan,
                                                  std::uint64_t gpu_memory_budget = 0);
 
-/// Attribution attached to every scan contract created by one plan build.
-/// Execution-time plans carry a window id; plans built before an execution
-/// window carry a non-zero planning/finalize generation instead.
-struct scan_contract_provenance {
-  std::optional<uint64_t> window_id;
-  uint64_t finalize_generation = 0;
-  op::scan::certification_budget budget;
-  op::scan::test_injections injections;
-  uint64_t setting_lookups          = 0;
-  uint64_t certification_scan_index = 0;
-  uint64_t lineage_time_us          = 0;
-  std::optional<std::pair<op::scan::verdict_reason, std::string>> first_pre_decline;
-  // A fragment publishes cuDF batches directly; it has no DuckDB host exporter.
-  bool host_export_available = true;
-};
-
-/// True when virtual column @p id of an `iceberg_scan` is a row-lineage column of a V3 table:
-/// `_row_id`, bound to the row-id column id, or `_last_updated_sequence_number`.
-[[nodiscard]] bool is_iceberg_row_lineage_column(duckdb::column_t id,
-                                                 duckdb::TableColumn const& column);
-
-/// Row lineage of every file of the scan's bound file list, read off what the Iceberg extension
-/// attached to it. Throws std::invalid_argument naming what a file's entry does not prove.
-[[nodiscard]] op::scan::bound_row_lineage bound_file_row_lineage(
-  duckdb::FunctionData const* bind_data);
-
-/// Provenance for the scans of one plan built outside an execution window. It reserves a planning
-/// generation: call it once per plan and give every scan of that plan the same value.
-[[nodiscard]] scan_contract_provenance standalone_scan_contract_provenance();
-
-/// Resolved parquet file set identifying a parquet-family scan
-/// ("parquet_scan" / "read_parquet" / "sirius_read_parquet"), derived exactly
-/// as the scan's ingestible_table_info derives it — so a plan-time cache probe
-/// and the prepare-time cache match see the same identity. Returns empty when
-/// the identity cannot be resolved (non-parquet function, missing bind data,
-/// empty file list, or a missing/NULL sirius_read_parquet URI parameter);
-/// callers treat empty as "no identity", never as an error.
-[[nodiscard]] std::vector<std::string> resolve_parquet_scan_file_paths(
-  std::string_view function_name,
-  duckdb::FunctionData const* bind_data,
-  duckdb::vector<duckdb::Value> const& parameters);
 
 //! Bind unpushed filters to output positions; the scan projection must include their columns.
 duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> extract_unpushed_scan_filters(
@@ -141,8 +96,6 @@ duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> extract_unpushed_scan_fil
 class sirius_physical_plan_generator {
  public:
   explicit sirius_physical_plan_generator(duckdb::ClientContext& context);
-  sirius_physical_plan_generator(duckdb::ClientContext& context,
-                                 scan_contract_provenance provenance);
   ~sirius_physical_plan_generator();
 
   // Original frontend SQL for validating COPY options consumed by DuckDB binding.
@@ -359,9 +312,6 @@ class sirius_physical_plan_generator {
   duckdb::unordered_map<sirius::op::sirius_physical_operator const*, duckdb::LogicalGet const*>
     planned_scan_sources;
 
-  std::shared_ptr<sirius::transparent::read_view_registry> read_views;
-  uint64_t next_scan_node_id = 0;
-  scan_contract_provenance contract_provenance;
   //! Whether framed windows plan onto full-key sort cuts (including unpartitioned windows).
   bool allow_full_key_window_cuts = true;
 

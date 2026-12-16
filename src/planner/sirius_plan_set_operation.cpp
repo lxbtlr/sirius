@@ -421,7 +421,7 @@ sirius_physical_plan_generator::plan_except_intersect(duckdb::LogicalSetOperatio
       std::move(arms),
       key_types,
       op.estimated_cardinality,
-      {.max_rows = std::numeric_limits<cudf::size_type>::max(), .max_bytes = max_bytes});
+      {.max_rows = std::numeric_limits<std::int32_t>::max(), .max_bytes = max_bytes});
   }
 
   auto conditions = sirius::wrap_join_conditions(null_safe_column_conditions(op.types));

@@ -16,7 +16,6 @@
 
 #pragma once
 
-#include "expression_evaluator/query_caches.hpp"
 #include "sirius_config.hpp"
 
 #include <memory>
@@ -25,11 +24,6 @@
 #include <vector>
 
 namespace sirius {
-
-namespace telemetry {
-class telemetry_context;
-}  // namespace telemetry
-
 namespace pipeline {
 
 //! Context for plan-time pipeline construction.
@@ -37,89 +31,56 @@ namespace pipeline {
 //! without an engine instance (e.g. at optimizer/bind time).
 class pipeline_build_context {
  public:
-  //! @param telemetry_context SiriusContext-wide telemetry context; may be null
-  //!        when pipelines are built without an engine (tests, optimizer/bind).
-  //!        Carried into each sirius_pipeline so operators can build data_batch
-  //!        probes.
-  //! @param num_gpus Number of GPUs when constructing a context without an engine (primarily unit
-  //!        tests). Carries no GPU ids, so partitions stay unpinned; converting a plan with
-  //!        num_gpus > 1 through this constructor is rejected by
+  //! @param num_gpus Number of devices when constructing a context without an engine (primarily
+  //!        unit tests). Carries no device ids, so partitions stay unpinned; converting a plan
+  //!        with num_gpus > 1 through this constructor is rejected by
   //!        sirius_pipeline_converter::configure_partition_consumers, which cannot place
   //!        partitions without ids.
   //! @param operator_params Immutable per-query operator-policy snapshot. A null value installs a
   //!        fail-closed default snapshot.
-  //! @param expression_caches Query-owned expression caches shared by all copied contexts,
-  //! pipelines, and task-local evaluators. A null value creates new caches.
   explicit pipeline_build_context(
-    std::shared_ptr<const telemetry::telemetry_context> telemetry_context,
-    int num_gpus                                                             = 1,
-    std::shared_ptr<const sirius::operator_params> operator_params           = nullptr,
-    std::shared_ptr<const sirius::expression_query_caches> expression_caches = nullptr)
-    : _telemetry_context(std::move(telemetry_context)),
-      _num_gpus(num_gpus),
+    int num_gpus = 1, std::shared_ptr<const sirius::operator_params> operator_params = nullptr)
+    : _num_gpus(num_gpus),
       _operator_params(operator_params ? std::move(operator_params)
-                                       : std::make_shared<const sirius::operator_params>()),
-      _expression_caches(sirius::query_caches_or_private(std::move(expression_caches)))
+                                       : std::make_shared<const sirius::operator_params>())
   {
   }
 
-  //! Construct an engine-backed context from the configured GPU set. The GPU count is derived
-  //! from the same ids used for execution routing, so planning cannot accidentally use the raw
-  //! hardware count when the Sirius config selected a subset of visible GPUs.
+  //! Construct an engine-backed context from the configured device set. The device count is
+  //! derived from the same ids used for execution routing.
   //!
-  //! @param telemetry_context SiriusContext-wide telemetry context
-  //! @param active_gpu_ids GPU device ids used for execution routing
+  //! @param active_gpu_ids Device ids used for execution routing
   //! @param operator_params Immutable per-query operator-policy snapshot. A null value installs a
   //!        fail-closed default snapshot.
-  //! @param expression_caches Query-owned expression caches shared by all copied contexts,
-  //! pipelines, and task-local evaluators. A null value creates new caches.
-  pipeline_build_context(
-    std::shared_ptr<const telemetry::telemetry_context> telemetry_context,
-    std::vector<int> active_gpu_ids,
-    std::shared_ptr<const sirius::operator_params> operator_params           = nullptr,
-    std::shared_ptr<const sirius::expression_query_caches> expression_caches = nullptr)
-    : _telemetry_context(std::move(telemetry_context)),
-      _active_gpu_ids(std::move(active_gpu_ids)),
+  pipeline_build_context(std::vector<int> active_gpu_ids,
+                         std::shared_ptr<const sirius::operator_params> operator_params)
+    : _active_gpu_ids(std::move(active_gpu_ids)),
       _operator_params(operator_params ? std::move(operator_params)
-                                       : std::make_shared<const sirius::operator_params>()),
-      _expression_caches(sirius::query_caches_or_private(std::move(expression_caches)))
+                                       : std::make_shared<const sirius::operator_params>())
   {
     if (_active_gpu_ids.empty()) {
       throw std::invalid_argument(
-        "pipeline_build_context requires at least one configured GPU device id");
+        "pipeline_build_context requires at least one configured device id");
     }
     _num_gpus = static_cast<int>(_active_gpu_ids.size());
   }
 
   [[nodiscard]] int num_gpus() const { return _num_gpus; }
 
-  //! Sorted, deduped device ids of the GPUs the query runs on. Handed to every partition consumer,
-  //! whose partition placements must stay within it. Empty only when built through the engine-free
-  //! test constructor.
+  //! Sorted, deduped ids of the devices the query runs on. Handed to every partition consumer,
+  //! whose partition placements must stay within it. Empty only when built through the
+  //! engine-free constructor.
   [[nodiscard]] const std::vector<int>& active_gpu_ids() const { return _active_gpu_ids; }
-
-  [[nodiscard]] const std::shared_ptr<const telemetry::telemetry_context>& telemetry_context() const
-  {
-    return _telemetry_context;
-  }
 
   [[nodiscard]] const sirius::operator_params& get_operator_params() const noexcept
   {
     return *_operator_params;
   }
 
-  [[nodiscard]] const std::shared_ptr<const sirius::expression_query_caches>&
-  get_expression_query_caches() const noexcept
-  {
-    return _expression_caches;
-  }
-
  private:
-  std::shared_ptr<const telemetry::telemetry_context> _telemetry_context;
   int _num_gpus = 1;
   std::vector<int> _active_gpu_ids;
   std::shared_ptr<const sirius::operator_params> _operator_params;
-  std::shared_ptr<const sirius::expression_query_caches> _expression_caches;
 };
 
 }  // namespace pipeline

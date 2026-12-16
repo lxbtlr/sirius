@@ -22,7 +22,6 @@
 #include "downgrade/spill_policy.hpp"
 #include "log/logging.hpp"
 
-#include <nvtx3/nvtx3.hpp>
 
 #include <absl/cleanup/cleanup.h>
 #include <cucascade/io/cache/fs_cache.hpp>
@@ -472,7 +471,6 @@ void downgrade_executor::processing_loop()
                   planned_bytes.fetch_sub(candidate_bytes, std::memory_order_relaxed);
                 };
                 try {
-                  nvtx3::scoped_range nvtx_range{"sirius::downgrade::convert_batch"};
                   auto result =
                     cand->convert(targets, ::cuda::stream_ref{exc_stream.get()}, res_mgr, false);
                   if (result) {
@@ -560,7 +558,6 @@ void downgrade_executor::processing_loop()
                 failed_pipeline_candidates.push_back(std::move(cand));
               };
               try {
-                nvtx3::scoped_range nvtx_range{"sirius::downgrade::convert_task_batches"};
                 auto result =
                   cand->convert(targets, ::cuda::stream_ref{exc_stream.get()}, res_mgr, false);
                 if (result) {
