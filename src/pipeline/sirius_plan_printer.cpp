@@ -16,9 +16,6 @@
 
 #include "pipeline/sirius_plan_printer.hpp"
 
-#include "duckdb/common/enums/join_type.hpp"
-#include "op/sirius_physical_hash_join.hpp"
-#include "op/sirius_physical_nested_loop_join.hpp"
 #include "op/sirius_physical_operator_type.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 
@@ -299,15 +296,6 @@ std::vector<std::string> sirius_plan_printer::get_operator_detail_lines(
   const op::sirius_physical_operator& op)
 {
   std::vector<std::string> lines;
-
-  // Join type annotation ("  type: INNER")
-  if (op.type == op::SiriusPhysicalOperatorType::HASH_JOIN) {
-    lines.push_back("  type: " +
-                    duckdb::JoinTypeToString(op.Cast<op::sirius_physical_hash_join>().join_type));
-  } else if (op.type == op::SiriusPhysicalOperatorType::NESTED_LOOP_JOIN) {
-    lines.push_back("  type: " + duckdb::JoinTypeToString(
-                                   op.Cast<op::sirius_physical_nested_loop_join>().join_type));
-  }
 
   // Scan function name annotation ("  scan: seq_scan")
   std::string scan_name;

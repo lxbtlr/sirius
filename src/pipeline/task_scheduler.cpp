@@ -29,8 +29,6 @@
 #include "pipeline/sirius_pipeline_itask.hpp"
 #include "pipeline/task_submission.hpp"
 #include "planner/query.hpp"
-#include "telemetry-bridge/gen/quent.hpp"
-#include "telemetry/telemetry_context.hpp"
 #include "transparent/replay_admission.hpp"
 
 #include "accel/tier.hpp"
@@ -64,22 +62,12 @@ task_scheduler::task_scheduler(
   sirius::exec::query_lifecycle_registry& lifecycle,
   const exec::thread_pool_config& gpu_executor_config,
   sirius::accel::reservation_manager& mem_mgr,
-  std::shared_ptr<const telemetry::telemetry_context> telemetry_context,
-  const cucascade::memory::system_topology_info* sys_topology,
+  const sirius::accel::device_topology* sys_topology,
   const std::vector<std::unique_ptr<sirius::parallel::downgrade_executor>>* downgrade_executors)
   // Shared with every gpu_pipeline_executor's queue so both agree on which query a task
   // belongs to; see pipeline::index_keys_for.
-  : _task_queue(&index_keys_for),
-    _task_queue_telemetry(telemetry_context->context().task_queue_observer()->handle()),
-    _query_lifecycle(lifecycle),
-    _telemetry_context(std::move(telemetry_context))
+  : _task_queue(&index_keys_for), _query_lifecycle(lifecycle)
 {
-  _task_queue_telemetry.created({
-    .worker_id     = quent::worker::WorkerId{_telemetry_context->worker_id()},
-    .gpu_device_id = std::nullopt,
-    .label         = "task-scheduler-gpu-queue",
-  });
-
   // Self-publisher: schedule() uses this to wake management_eventloop when a
   // new task is pushed, so the loop can re-run the matcher against any device
   // that is already in _ready_devices.
@@ -91,17 +79,16 @@ task_scheduler::task_scheduler(
     auto config   = gpu_executor_config;
     int device_id = space->get_device_id();
     if (sys_topology) {
-      auto it = std::find_if(sys_topology->gpus.begin(),
-                             sys_topology->gpus.end(),
-                             [device_id](const cucascade::memory::gpu_topology_info& dev) {
-                               return std::cmp_equal(dev.id, device_id);
-                             });
-
-      if (it != sys_topology->gpus.end()) {
-        // The pool's own affinity is a configured list, or the CPUs left after sirius_config
-        // reserved the REST reactors' CPUs.
-        config.cpu_affinity_list =
-          gpu_executor_cpu_affinity(it->cpu_cores, config.cpu_affinity_list);
+      auto device = std::ranges::find_if(
+        sys_topology->devices, [device_id](auto const& dev) { return dev.id == device_id; });
+      if (device != sys_topology->devices.end()) {
+        auto node = std::ranges::find_if(sys_topology->numa_nodes, [&](auto const& numa) {
+          return numa.id == device->numa_node;
+        });
+        if (node != sys_topology->numa_nodes.end()) {
+          // The pool's own affinity is a configured list, or every CPU.
+          config.cpu_affinity_list = gpu_executor_cpu_affinity(node->cpus, config.cpu_affinity_list);
+        }
       }
     }
     // Find matching downgrade executor for this GPU space
@@ -122,8 +109,7 @@ task_scheduler::task_scheduler(
                                               config,
                                               const_cast<sirius::accel::memory_space*>(space),
                                               _task_request_channel.make_publisher(),
-                                              dg_exec,
-                                              _telemetry_context));
+                                              dg_exec));
   }
 }
 
@@ -149,10 +135,6 @@ void task_scheduler::schedule(std::unique_ptr<sirius::parallel::itask> input)
         throw transparent::classified_execution_error(
           transparent::late_failure_cause::physical_input,
           "GPU task requires a device without a configured executor");
-    }
-    if (auto* pipeline_task = dynamic_cast<sirius_pipeline_itask*>(task.get())) {
-      pipeline_task->telemetry_fsm().queued(
-        {.queue = {.target = _task_queue_telemetry.id(), .data = {.entries = 1}}});
     }
     // Read before the move: reporting a drop needs the query, and `task` is gone after push().
     const auto pushed_query =
@@ -278,13 +260,6 @@ void task_scheduler::validate_query_complete(sirius::query_id_t query_id)
 
 void task_scheduler::management_eventloop()
 {
-  quent::Handle<quent::TaskManagerLoopThread> scheduler_thread_telemetry_handle =
-    _telemetry_context->context().task_manager_loop_thread_observer()->handle();
-  scheduler_thread_telemetry_handle.spawned({
-    .label    = "task-scheduler-thread",
-    .group_id = _telemetry_context->shared_group_id(),
-  });
-
   // Each pass tops up the two things the matcher needs — known ready devices
   // and a non-empty queue — sleeping only for whichever is missing. The queue
   // sleep (not the channel) is what hears the downgrade executor returning
@@ -376,13 +351,6 @@ void task_scheduler::management_eventloop()
             _query_event_publisher->publish_task_deployed(
               query_id, operator_id, operator_type, device_id);
           }
-        }
-
-        if (auto* pipeline_task = dynamic_cast<sirius_pipeline_itask*>(task.get())) {
-          pipeline_task->telemetry_fsm().routing({
-            .preferred_device_id = device_id,
-            .manager_thread      = {scheduler_thread_telemetry_handle.id()},
-          });
         }
 
         // // Log prefix "[mgpu-audit] pipeline_task dispatched to GPU N" is

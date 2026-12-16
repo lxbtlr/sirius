@@ -19,8 +19,6 @@
 #include "op/sirius_physical_operator.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "query_id.hpp"
-#include "telemetry-bridge/gen/uuid.rs.h"
-#include "telemetry/telemetry_context.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -48,12 +46,9 @@ class query {
    *
    * @param pipelines The ordered pipelines required to execute this query.
    * @param query_id The engine-wide query identity.
-   * @param telemetry_info Info useful for emitting identifiable telemetry.
    */
   query(std::vector<std::shared_ptr<pipeline::sirius_pipeline>> pipelines,
-        const quent::Context& context,
-        sirius::query_id_t query_id,
-        telemetry::query_telemetry_info telemetry_info);
+        sirius::query_id_t query_id);
 
   ~query() = default;
 
@@ -106,8 +101,6 @@ class query {
   //! This query's id (lower = created earlier = scheduled first), supplied by the execution
   //! window rather than minted here — see sirius::query_id_t.
   sirius::query_id_t _query_id;
-  //! Unique ID for this plan
-  quent::Uuid _plan_id;
   //! Pipelines and the order in which they must be executed in order to successfully complete the
   // query.
   std::vector<std::shared_ptr<pipeline::sirius_pipeline>> _pipelines;

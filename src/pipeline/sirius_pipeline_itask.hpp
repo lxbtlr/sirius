@@ -19,11 +19,6 @@
 #include "op/sirius_physical_operator.hpp"
 #include "parallel/task.hpp"
 #include "pipeline/sirius_pipeline_task_states.hpp"
-#include "telemetry-bridge/gen/quent.hpp"
-
-#include <cudf/utilities/default_stream.hpp>
-
-#include <cuda/stream>
 
 #include "accel/data_batch.hpp"
 
@@ -106,12 +101,6 @@ class sirius_pipeline_itask : public parallel::itask {
     return _global_state->cast<sirius_pipeline_task_global_state>().get_pipeline_id();
   }
 
-  [[nodiscard]] quent::DynamicFsmHandle<quent::Task>& telemetry_fsm() noexcept
-  {
-    return _telemetry_fsm;
-  };
-  void set_telemetry_finalized() noexcept { _telemetry_finalized = true; }
-
  protected:
   /**
    * @brief Protected constructor for derived classes.
@@ -123,10 +112,6 @@ class sirius_pipeline_itask : public parallel::itask {
   sirius_pipeline_itask(uint64_t task_id,
                         std::unique_ptr<sirius_pipeline_task_local_state> local_state,
                         std::shared_ptr<sirius_pipeline_task_global_state> global_state);
-
- private:
-  quent::DynamicFsmHandle<quent::Task> _telemetry_fsm;
-  bool _telemetry_finalized{false};
 };
 
 }  // namespace pipeline

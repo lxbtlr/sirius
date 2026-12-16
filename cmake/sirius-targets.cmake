@@ -28,11 +28,11 @@ if(SIRIUS_DEVELOPER_MODE)
   target_compile_definitions(sirius_objects PRIVATE SIRIUS_DEVELOPER_MODE)
 endif()
 
-add_library(sirius_core STATIC $<TARGET_OBJECTS:sirius_objects>)
+add_library(sirius_core STATIC $<TARGET_OBJECTS:sirius_objects> $<TARGET_OBJECTS:sirius_accel>)
 set_target_properties(sirius_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(sirius_shared SHARED src/sirius_library_anchor.cpp
-                                 $<TARGET_OBJECTS:sirius_objects>)
+                                 $<TARGET_OBJECTS:sirius_objects> $<TARGET_OBJECTS:sirius_accel>)
 foreach(_target sirius_core sirius_shared)
   target_sources(${_target} PRIVATE $<TARGET_OBJECTS:sirius_spdlog_sink>)
 endforeach()

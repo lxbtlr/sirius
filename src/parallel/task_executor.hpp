@@ -23,7 +23,6 @@
 #include "exec/query_lifecycle_registry.hpp"
 #include "parallel/task.hpp"
 #include "query_id.hpp"
-#include "telemetry-bridge/gen/quent.hpp"
 
 #include <atomic>
 #include <memory>
@@ -31,9 +30,6 @@
 #include <thread>
 
 namespace sirius {
-namespace telemetry {
-class telemetry_context;
-}  // namespace telemetry
 
 namespace parallel {
 
@@ -52,14 +48,8 @@ namespace parallel {
  */
 class itask_executor {
  public:
-  /**
-   * @param device_id GPU this executor is bound to, if any. Used to parent the
-   * task-queue telemetry under that GPU's device group instead of the engine.
-   */
   explicit itask_executor(sirius::exec::query_lifecycle_registry& lifecycle,
-                          exec::thread_pool_config config,
-                          std::shared_ptr<const telemetry::telemetry_context> telemetry_context,
-                          std::optional<int> device_id = std::nullopt);
+                          exec::thread_pool_config config);
 
   virtual ~itask_executor();
 
@@ -153,8 +143,8 @@ class itask_executor {
    * @brief Return a per-worker-thread init function for the thread pool.
    *
    * Called once during start() before the thread pool is created. The default
-   * returns nullptr (no per-thread init). Override to set the CUDA device or
-   * perform other per-thread setup.
+   * returns nullptr (no per-thread init). Override to bind the thread to a
+   * device or perform other per-thread setup.
    */
   virtual sirius::exec::invocable<void()> get_per_thread_init() { return nullptr; }
 
@@ -178,8 +168,7 @@ class itask_executor {
   /**
    * @brief Called from stop() after the thread pool has been stopped.
    *
-   * Override for any final cleanup (e.g. destroying a CUDA stream in
-   * downgrade_executor).
+   * Override for any final cleanup.
    */
   virtual void on_stopped() {}
 
@@ -194,8 +183,6 @@ class itask_executor {
   /// Non-owning; the runtime or test fixture must outlive this executor.
   exec::query_lifecycle_registry& _query_lifecycle;
   std::thread _manager_thread;
-  std::shared_ptr<const telemetry::telemetry_context> _telemetry_context;
-  quent::Handle<quent::TaskQueue> _task_queue_telemetry;
 };
 
 }  // namespace parallel

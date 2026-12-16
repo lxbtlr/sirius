@@ -4,10 +4,7 @@ target_sources(
           aggregate/aggregate_plan.cpp
           partition/partition_exchange.cpp
           partition/consumer_partition_policy.cpp
-          result/host_table_chunk_reader.cpp
           sirius_physical_column_data_scan.cpp
-          sirius_physical_streaming_sink.cpp
-          sirius_physical_streaming_source.cpp
           sirius_physical_concat.cpp
           sirius_physical_cte.cpp
           sirius_physical_empty_result.cpp

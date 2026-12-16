@@ -39,14 +39,23 @@ namespace sirius::planner {
 
 namespace {
 
+/// |v| as unsigned, defined for the minimum value too.
+template <typename T>
+std::uint64_t decimal_magnitude(T value)
+{
+  auto const wide = static_cast<std::int64_t>(value);
+  return wide < 0 ? std::uint64_t{0} - static_cast<std::uint64_t>(wide)
+                  : static_cast<std::uint64_t>(wide);
+}
+
 /// The magnitude of the unscaled integer a DECIMAL statistics bound holds.
 std::optional<std::uint64_t> unscaled_magnitude(duckdb::Value const& value)
 {
   if (value.IsNull()) { return std::nullopt; }
   switch (value.type().InternalType()) {
-    case duckdb::PhysicalType::INT16: return op::decimal_magnitude(value.GetValueUnsafe<int16_t>());
-    case duckdb::PhysicalType::INT32: return op::decimal_magnitude(value.GetValueUnsafe<int32_t>());
-    case duckdb::PhysicalType::INT64: return op::decimal_magnitude(value.GetValueUnsafe<int64_t>());
+    case duckdb::PhysicalType::INT16: return decimal_magnitude(value.GetValueUnsafe<int16_t>());
+    case duckdb::PhysicalType::INT32: return decimal_magnitude(value.GetValueUnsafe<int32_t>());
+    case duckdb::PhysicalType::INT64: return decimal_magnitude(value.GetValueUnsafe<int64_t>());
     case duckdb::PhysicalType::INT128: {
       // A bound beyond 64 bits proves nothing useful: such a column can be neither widened nor
       // narrowed by it.
@@ -54,7 +63,7 @@ std::optional<std::uint64_t> unscaled_magnitude(duckdb::Value const& value)
       if (!duckdb::Hugeint::TryCast(value.GetValueUnsafe<duckdb::hugeint_t>(), narrow)) {
         return std::nullopt;
       }
-      return op::decimal_magnitude(narrow);
+      return decimal_magnitude(narrow);
     }
     default: return std::nullopt;
   }

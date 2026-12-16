@@ -60,7 +60,6 @@ struct unary_op {
 
   [[nodiscard]] sirius::logical_type return_type() const;
 
-  std::size_t cudf_ast_op_count() const;
   /// Display text shaped like DuckDB's Expression::ToString.
   [[nodiscard]] std::string to_string() const;
 };

@@ -273,7 +273,6 @@ class completion_handler {
   std::function<bool()> interrupted;
   std::shared_ptr<transparent::test_injections const> injections;
   std::atomic<uint64_t> injected_oom_attempts{0};
-  std::atomic<uint64_t> injected_launch_attempts{0};
   std::thread::id execution_owner;      // Set by execute before preparation is armed.
   bool non_rollbackable_state = false;  // Latched by the query thread before task submission.
 

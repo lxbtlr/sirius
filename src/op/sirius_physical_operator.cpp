@@ -27,6 +27,7 @@
 #include "accel/errors.hpp"
 
 #include <algorithm>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <stdexcept>

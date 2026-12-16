@@ -74,7 +74,6 @@ class case_expr {
   /// aggregate FILTER: DuckDB computes the aggregate's arguments and FILTER on every row.
   bool eager = false;
 
-  std::size_t cudf_ast_op_count() const;
   /// Display text shaped like DuckDB's Expression::ToString.
   [[nodiscard]] std::string to_string() const;
 

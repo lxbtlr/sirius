@@ -16,8 +16,6 @@
 
 #pragma once
 
-#include "sirius_registration.hpp"
-
 #include <duckdb/common/multi_file/multi_file_states.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
 
@@ -27,17 +25,13 @@ namespace sirius::planner {
 
 /// The column names the table function bound, in LogicalGet order. LogicalGet::names carries the
 /// query's column aliases (`AS t(b, a)`), which name no column of the source. Falls back to
-/// LogicalGet::names, aliases included, when the bind data is neither of the two kinds below or
+/// LogicalGet::names, aliases included, when the bind data is not a multi-file scan's or
 /// holds a different number of columns.
 inline duckdb::vector<std::string> scan_source_names(duckdb::LogicalGet const& op)
 {
   if (auto const* multi_file = dynamic_cast<duckdb::MultiFileBindData const*>(op.bind_data.get());
       multi_file && multi_file->names.size() == op.names.size()) {
     return duckdb::IdentifiersToStrings(multi_file->names);
-  }
-  if (auto const* s3 = dynamic_cast<duckdb::SiriusReadParquetBindData const*>(op.bind_data.get());
-      s3 && s3->bound_names.size() == op.names.size()) {
-    return s3->bound_names;
   }
   return duckdb::IdentifiersToStrings(op.names);
 }

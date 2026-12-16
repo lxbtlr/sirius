@@ -22,13 +22,11 @@
 #include "pipeline/sirius_pipeline.hpp"
 #include "pipeline/sirius_pipeline_itask.hpp"
 #include "pipeline/sirius_pipeline_task_states.hpp"
-#include "telemetry-bridge/gen/quent.hpp"
 
 #include "accel/data_batch.hpp"
 #include "accel/data_repository.hpp"
 #include "accel/repository_manager.hpp"
 #include "accel/memory_reservation.hpp"
-#include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -130,11 +128,9 @@ class gpu_pipeline_task_local_state : public sirius_pipeline_task_local_state {
   /**
    * @brief Estimate the bytes prepare_for_processing will allocate in the target space.
    *
-   * Counts inputs that are not GPU-resident (host/disk upgrades) and, when @p target_space is
-   * given, GPU-resident inputs living in a different memory space — those are cloned into the
+   * Counts inputs that are not device-resident (host/disk upgrades) and, when @p target_space is
+   * given, device-resident inputs living in a different memory space — those are cloned into the
    * target space by lock_or_prepare_batch, so their bytes are part of the task's footprint.
-   * Resident scan inputs cached in HOST are also counted, since they require an upload before
-   * execution.
    */
   [[nodiscard]] std::size_t get_estimated_bytes_to_materialize_input(
     const sirius::accel::memory_space* target_space) const;
@@ -253,17 +249,6 @@ class gpu_pipeline_task : public sirius_pipeline_itask {
    */
   void publish_output(op::operator_data& output_batches) override;
 
-  /// Restore the sink's deferred input, if it carries a port directive.
-  ///
-  /// Split out from @ref publish_output so the caller can bound the OOM-reschedule window to the
-  /// restoration alone: a sink publishes incrementally, so an OOM inside sink() has already
-  /// committed batches and replaying its input would duplicate them.
-  std::unique_ptr<op::operator_data> materialize_sink_input(op::operator_data& output_data);
-
-  /// Publish @p materialized (or @p output_batches when there was nothing to restore) to the sink.
-  void publish_output(op::operator_data& output_batches,
-                      op::operator_data* materialized);
-
   /**
    * @brief Get the input size for this task
    *
@@ -312,16 +297,17 @@ class gpu_pipeline_task : public sirius_pipeline_itask {
     uint64_t task_id, std::unique_ptr<sirius_pipeline_task_local_state> local_state);
 
  private:
+  /// Bytes charged to the task's reservation by live allocations.
+  [[nodiscard]] std::size_t allocated_bytes() const noexcept;
+
   std::vector<sirius::accel::data_repository*> _data_repos;
-  cucascade::memory::reservation_aware_resource_adaptor* _allocator = nullptr;
+  /// The reservation this task executes under, held from execute() until the task is destroyed.
+  std::unique_ptr<sirius::accel::memory_reservation> _reservation;
   /// Non-owning subscription ledger: the input data_batches this task subscribed to in its
   /// constructor so that the downgrade_executor can know that the data_baches are in a task.
   /// weak_ptr so that memory can be released as soon as the last owner drops.
   /// This is used in the destructor to unsubscribe.
   std::vector<std::weak_ptr<sirius::accel::data_batch>> _subscribed_batches;
-  /// MemorySpace used by the task reservation (nil id = none).
-  quent::Uuid _reservation_memory_resource_id{quent::nil_uuid()};
-  uint64_t _reservation_bytes = 0;
 };
 
 /**

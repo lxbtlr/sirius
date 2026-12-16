@@ -19,6 +19,7 @@
 #include "data/convertible_data.hpp"
 #include "data/convertible_data_batch.hpp"
 #include "data/convertible_gpu_pipeline_task.hpp"
+#include "accel/host_block_pool.hpp"
 #include "downgrade/spill_policy.hpp"
 #include "log/logging.hpp"
 

@@ -16,7 +16,6 @@
 
 #include "planner/delim_cte_proof.hpp"
 
-#include "planner/connector_registry.hpp"
 
 #include <duckdb/function/scalar_function.hpp>
 #include <duckdb/main/client_context.hpp>
@@ -46,12 +45,11 @@ using duckdb::LogicalOperatorType;
 
 // DuckDB counts only native tables as repeatable inputs. A Parquet file does not change while a
 // query reads it, so Sirius counts Parquet scans too.
-bool is_repeatable_scan(duckdb::LogicalGet const& get, duckdb::ClientContext& context)
+bool is_repeatable_scan(duckdb::LogicalGet const& get, duckdb::ClientContext& /*context*/)
 {
   if (get.GetTable()) { return true; }
-  auto const* source = lookup_connector(get, context);
-  return source != nullptr &&
-         (source->function_name == "read_parquet" || source->function_name == "parquet_scan");
+  auto const name = get.function.GetName().GetIdentifierName();
+  return name == "read_parquet" || name == "parquet_scan";
 }
 
 // DuckDB's HasPartitionedRecursiveReferences (delim_join_cte_rewriter.cpp).

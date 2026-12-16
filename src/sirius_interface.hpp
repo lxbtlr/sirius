@@ -20,12 +20,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "sirius_engine.hpp"
 
-#include <optional>
-
 namespace sirius {
-namespace transparent {
-class read_view_registry;
-}
 
 class sirius_prepared_statement_data {
  public:
@@ -36,8 +31,6 @@ class sirius_prepared_statement_data {
   duckdb::unique_ptr<op::sirius_physical_operator> sirius_physical_plan;
   //! The prepared statement data
   duckdb::shared_ptr<duckdb::PreparedStatementData> prepared;
-  //! Query-local contracts collected from the finalized GPU plan.
-  std::shared_ptr<transparent::read_view_registry> read_views;
 };
 
 struct sirius_active_query_context {
@@ -52,15 +45,9 @@ struct sirius_active_query_context {
 
 class sirius_interface {
  public:
-  sirius_interface(duckdb::ClientContext& client_context,
-                   std::optional<std::string> query_label   = std::nullopt,
-                   std::optional<std::string> session_label = std::nullopt);
+  explicit sirius_interface(duckdb::ClientContext& client_context);
   //! The client context
   duckdb::ClientContext& client_context;
-  //! Optional label for this query's telemetry instance name
-  std::optional<std::string> query_label;
-  //! Optional sticky per-connection label selecting the telemetry query group
-  std::optional<std::string> session_label;
   //! The currently active query context
   duckdb::unique_ptr<sirius_active_query_context> sirius_active_query;
   //! Execute the query

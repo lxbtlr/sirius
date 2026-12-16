@@ -18,13 +18,12 @@
 #include <data/data_batch_utils.hpp>
 #include <data/sirius_converter_registry.hpp>
 #include <helper/type_conversions.hpp>
-#include <op/result/host_table_chunk_reader.hpp>
 #include <op/sirius_physical_result_collector.hpp>
 #include <pipeline/sirius_meta_pipeline.hpp>
 #include <pipeline/sirius_pipeline.hpp>
 #include <sirius_interface.hpp>
 
-// cucascade
+// accel
 #include "accel/representations.hpp"
 #include "accel/data_batch.hpp"
 #include "accel/tier.hpp"
@@ -136,7 +135,7 @@ void sirius_physical_materialized_collector::sink(const operator_data& input_dat
     _positions.record(position);
   }
 
-  auto sink_single_batch = [this, position, stream](
+  auto sink_single_batch = [this, position](
                              std::shared_ptr<sirius::accel::data_batch> const& input_batch) {
     // Acquire read-only access to inspect the batch
     auto ro    = input_batch->to_read_only();
@@ -162,7 +161,6 @@ void sirius_physical_materialized_collector::sink(const operator_data& input_dat
           "collection");
       }
       // Pick the host space with the most available memory.
-      /// TODO: prefer the NUMA-closest host space to the source GPU for locality.
       auto const* mem_space =
         *std::max_element(host_spaces.begin(), host_spaces.end(), [](auto const* a, auto const* b) {
           return a->get_available_memory() < b->get_available_memory();
@@ -186,15 +184,9 @@ void sirius_physical_materialized_collector::sink(const operator_data& input_dat
       auto result_batch =
         host_reservation != nullptr
           ? ro.clone_to<sirius::accel::host_data_representation>(
-              registry,
-              next_batch_id,
-              *host_reservation,
-              telemetry::quent_data_batch_probe::create(batch_telemetry(), next_batch_id))
+              registry, next_batch_id, *host_reservation)
           : ro.clone_to<sirius::accel::host_data_representation>(
-              registry,
-              next_batch_id,
-              mem_space,
-              telemetry::quent_data_batch_probe::create(batch_telemetry(), next_batch_id));
+              registry, next_batch_id, mem_space);
 
       // Access the result batch's data. Declared outside the if-block so result_ro outlives
       // the branch — data points into it and must not dangle when we reach the assert below.
@@ -209,38 +201,8 @@ void sirius_physical_materialized_collector::sink(const operator_data& input_dat
     // Data already in HOST tier -- read directly through the read_only accessor
     assert(dynamic_cast<const sirius::accel::host_data_representation*>(data) != nullptr);
 
-    using host_table_chunk_reader = ::sirius::op::result::host_table_chunk_reader;
-    auto const& host_table        = data->cast<sirius::accel::host_data_representation>();
-    // host_table_chunk_reader expects get_host_table() and ->allocation to be non-null;
-    // otherwise it will dereference a null unique_ptr (e.g. in column_reader::initialize).
-    auto const* ht = host_table.get_host_table().get();
-    if (!ht) {
-      throw invalid_input_exception(
-        "[GPUPhysicalMaterializedCollector] host_data_representation has null "
-        "get_host_table()");
-    }
-    if (!ht->allocation) {
-      throw invalid_input_exception(
-        "[GPUPhysicalMaterializedCollector] host_table allocation is null (cannot read chunks)");
-    }
-
-    host_table_chunk_reader chunk_reader(_client_ctx, host_table, result_column_types);
     duckdb::ColumnDataCollection local_collection(_client_ctx, result_column_types);
-    duckdb::ColumnDataAppendState append_state;
-    local_collection.InitializeAppend(append_state);
-
-    // Append into a task-local collection so chunk copies do not hold the shared lock.
-    while (true) {
-      // TODO(amin): it is fishy that append take a mutable reference to the chunk reader and we
-      // are passing local variable chunk reader by reference. We should investigate if this can
-      // cause any issues (e.g., if duckdb does not consume all data from the chunk reader in
-      // append and we move to the next chunk reader, then the previous chunk reader's state will
-      // be lost).
-      duckdb::DataChunk chunk;
-      if (!chunk_reader.get_next_chunk(chunk)) { break; }
-
-      local_collection.Append(append_state, chunk);
-    }
+    data->cast<sirius::accel::host_data_representation>().table().to_collection(local_collection);
 
     // Combine moves the local segments into the result collection without copying their rows.
     std::lock_guard<std::mutex> guard(lock);

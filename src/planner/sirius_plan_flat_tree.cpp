@@ -30,7 +30,6 @@
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
-#include "op/scan/table_scan/bound_read_view.hpp"
 #include "sirius/exception.hpp"
 
 #include <algorithm>
@@ -332,13 +331,11 @@ bool flatten(LogicalOperator& op, flat_tree& tree, key_source* keys)
   }
 }
 
-/// Whether two scans read the same view of the same source. This is the identity the transparent
-/// execution path itself compares between plans (`capture_bound_read_view`), which a table
-/// function's own bind-data equality does not reliably provide (parquet's does not, even for a
-/// scan against itself). Reads of the same files can still select different rows, such as two
-/// Iceberg snapshots with different deletes, so their selector evidence must match too; a sampled
-/// scan (`TABLESAMPLE`) draws rows at random and never matches.
-bool same_source(duckdb::ClientContext& context,
+/// Whether two scans read the same source: the same DuckDB table. A table function's own
+/// bind-data equality does not reliably say so (parquet's does not, even for a scan against
+/// itself), so scans of any other source never match. A sampled scan (`TABLESAMPLE`) draws rows at
+/// random and never matches either.
+bool same_source(duckdb::ClientContext& /*context*/,
                  duckdb::LogicalGet const& a,
                  duckdb::LogicalGet const& b)
 {
@@ -347,15 +344,9 @@ bool same_source(duckdb::ClientContext& context,
       a.names != b.names) {
     return false;
   }
-  try {
-    auto const view_a = sirius::op::scan::capture_bound_read_view(a, context);
-    auto const view_b = sirius::op::scan::capture_bound_read_view(b, context);
-    return view_a.identity && view_b.identity &&
-           view_a.identity->fingerprint == view_b.identity->fingerprint &&
-           sirius::op::scan::same_selector(view_a, view_b);
-  } catch (std::exception const&) {
-    return false;
-  }
+  auto const table_a = a.GetTable();
+  auto const table_b = b.GetTable();
+  return table_a && table_b && table_a.get() == table_b.get();
 }
 
 /// Whether two leaves produce the same rows: scans of one view, or scans of one CTE.

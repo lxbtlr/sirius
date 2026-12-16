@@ -518,18 +518,11 @@ struct input_stats {
   std::size_t bytes       = 0;
   operator_data_type type = operator_data_type::BASE;
   /// Mirrors @ref operator_data::is_resident on the data that fed this task,
-  /// captured at stats-build time. Used by sirius_gpu_scan_operator's memory
-  /// estimate to skip the decode-expansion factor on already-resident inputs.
+  /// captured at stats-build time.
   bool resident = false;
   /// Transient working set needed to materialize the input. Defaults to zero
   /// for callers that only provide the historical byte basis.
   std::size_t working_set_bytes = 0;
-  /// Whether scan normalization will cast a selected column of the resident scan input.
-  bool needs_carrier_conversion = false;
-  /// Exact bytes of the destinations those casts allocate (see
-  /// scan_operator_input::conversion_destination_bytes). Zero means unknown; the scan estimate
-  /// then keeps its conservative maximum-expansion bound.
-  std::size_t conversion_destination_bytes = 0;
 };
 
 //! sirius_physical_operator is the base class of the physical operators present in the

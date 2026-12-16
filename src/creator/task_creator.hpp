@@ -56,12 +56,8 @@ namespace sirius::planner {
 class query;
 }  // namespace sirius::planner
 
-namespace cucascade::memory {
-class topology_index;
-}  // namespace cucascade::memory
-
 namespace sirius::memory {
-using cucascade::memory::topology_index;
+class topology_index;
 }  // namespace sirius::memory
 
 namespace sirius::parallel {
@@ -123,7 +119,7 @@ class task_creator {
    *
    * @param config Configuration for the thread pool (thread count, name prefix, CPU affinity).
    * @param mem_res_mgr Reference to the memory reservation manager.
-   * @param topology_index Optional shared GPU<->NUMA index for NUMA-aware GPU routing.
+   * @param topology_index Optional shared device<->NUMA index for NUMA-aware device routing.
    */
   task_creator(sirius::exec::query_lifecycle_registry& lifecycle,
                task_creator_config config,

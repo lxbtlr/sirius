@@ -27,9 +27,8 @@
 #include "pipeline/gpu_pipeline_executor.hpp"
 #include "pipeline/task_request.hpp"
 #include "planner/query.hpp"
-#include "telemetry-bridge/gen/quent.hpp"
 
-#include <cucascade/memory/topology_discovery.hpp>
+#include "accel/device_backend.hpp"
 
 #include <atomic>
 #include <future>
@@ -42,9 +41,6 @@ namespace sirius::parallel {
 class downgrade_executor;
 }  // namespace sirius::parallel
 
-namespace sirius::telemetry {
-class telemetry_context;
-}  // namespace sirius::telemetry
 
 namespace sirius {
 
@@ -79,15 +75,13 @@ class task_scheduler {
    *
    * @param gpu_executor_config Configuration for the GPU pipeline executor thread pool
    * @param mem_mgr Reference to the memory reservation manager
-   * @param telemetry_context Shared pointer to the telemetry context
-   * @param sys_topology Optional system topology info for CPU affinity
+   * @param sys_topology Optional device topology, for CPU affinity
    * @param downgrade_executors Optional vector of downgrade executors
    */
   explicit task_scheduler(sirius::exec::query_lifecycle_registry& lifecycle,
                           const exec::thread_pool_config& gpu_executor_config,
                           sirius::accel::reservation_manager& mem_mgr,
-                          std::shared_ptr<const telemetry::telemetry_context> telemetry_context,
-                          const cucascade::memory::system_topology_info* sys_topology = nullptr,
+                          const sirius::accel::device_topology* sys_topology = nullptr,
                           const std::vector<std::unique_ptr<sirius::parallel::downgrade_executor>>*
                             downgrade_executors = nullptr);
 
@@ -233,10 +227,8 @@ class task_scheduler {
   /// Observer of query event transitions. Never null.
   std::shared_ptr<event::query_event_publisher> _query_event_publisher{
     std::make_shared<event::query_event_publisher>()};
-  quent::Handle<quent::TaskQueue> _task_queue_telemetry;
   /// Non-owning; the runtime registry outlives the scheduler.
   sirius::exec::query_lifecycle_registry& _query_lifecycle;
-  std::shared_ptr<const telemetry::telemetry_context> _telemetry_context;
 };
 
 }  // namespace pipeline

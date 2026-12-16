@@ -56,7 +56,6 @@ struct cast {
   /// A cast's result type is its target type.
   [[nodiscard]] sirius::logical_type const& return_type() const noexcept { return target_type; }
 
-  std::size_t cudf_ast_op_count() const;
   /// Display text shaped like DuckDB's Expression::ToString.
   [[nodiscard]] std::string to_string() const;
 };

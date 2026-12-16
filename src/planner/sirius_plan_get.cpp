@@ -15,13 +15,12 @@
  */
 
 
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
-#include "exec/stream_bind_catalog.hpp"
-#include "exec/stream_plan_bindings.hpp"
 #include "expression/ast/from_duckdb.hpp"
 #include "expression/ast/node.hpp"
 #include "helper/type_conversions.hpp"
@@ -76,42 +75,6 @@ duckdb::unique_ptr<duckdb::TableFilterSet> create_table_filter_set(
   return table_filter_set;
 }
 
-
-duckdb::unique_ptr<sirius::op::sirius_physical_operator>
-sirius_physical_plan_generator::create_streaming_source_plan(duckdb::LogicalGet& op)
-{
-  auto const* bind = dynamic_cast<sirius::exec::stream_source_bind_data const*>(op.bind_data.get());
-  if (bind == nullptr) {
-    throw duckdb::InternalException("sirius_stream_source is missing its stream bind data");
-  }
-
-  auto catalog        = sirius::exec::catalog_for(context);
-  auto const& binding = catalog->get(bind->stream_id);
-
-  // Projection pushdown is off; a narrowed column list here would disagree with the binder.
-  auto column_ids = op.GetColumnIds();
-  if (column_ids.size() != binding.types.size()) {
-    throw duckdb::NotImplementedException(
-      "sirius_stream_source: column projection into a stream read is not supported (stream "
-      "declares %llu columns, plan requests %llu)",
-      static_cast<unsigned long long>(binding.types.size()),
-      static_cast<unsigned long long>(column_ids.size()));
-  }
-
-  auto source =
-    duckdb::make_uniq<sirius::op::sirius_physical_streaming_source>(binding.types,
-                                                                    op.EstimateCardinality(context),
-                                                                    binding.repository,
-                                                                    binding.expected_senders);
-
-  // Admission sizes the stream from the declared count; the cardinality above is one row
-  // for a stream that declared none.
-  source->set_declared_rows(binding.estimated_rows);
-
-  // Plan owns op; catalog.built back-pointer for session registration.
-  catalog->set_built(bind->stream_id, source.get());
-  return source;
-}
 
 duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> extract_unpushed_scan_filters(
   duckdb::LogicalGet const& op, duckdb::TableFilterSet& table_filters)
@@ -168,11 +131,6 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
   if (!op.projected_input.empty()) {
     throw duckdb::InternalException(
       "LogicalGet::project_input can only be set for table-in-out functions");
-  }
-
-  // STREAMING_SOURCE leaf: fragment-declared repo + senders, not a file scan.
-  if (op.function.GetName() == sirius::exec::kStreamSourceFunctionName) {
-    return create_streaming_source_plan(op);
   }
 
   // Only DuckDB's own tables are scanned by Sirius; every other table function (Parquet, Iceberg,
@@ -318,7 +276,6 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
     original_types);
   node->named_parameters = std::move(op.named_parameters);
   node->table_index      = op.table_index.index;
-  planned_scan_sources.insert_or_assign(node.get(), &op);
   if (filter) {
     filter->children.push_back(std::move(node));
     return filter;

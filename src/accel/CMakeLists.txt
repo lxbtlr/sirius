@@ -20,4 +20,3 @@ set_target_properties(
              CXX_SCAN_FOR_MODULES OFF)
 target_include_directories(sirius_accel PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(sirius_accel PRIVATE sirius::duckdb_dependency)
-target_sources(sirius_objects PRIVATE $<TARGET_OBJECTS:sirius_accel>)

@@ -20,7 +20,6 @@
 #include "pipeline/gpu_pipeline_task.hpp"
 #include "pipeline/sirius_pipeline_itask.hpp"
 #include "pipeline/task_submission.hpp"
-#include "telemetry/telemetry_context.hpp"
 
 #include <memory>
 #include <stdexcept>
@@ -32,26 +31,13 @@ namespace parallel {
 
 itask_executor::itask_executor(
   sirius::exec::query_lifecycle_registry& lifecycle,
-  exec::thread_pool_config config,
-  std::shared_ptr<const telemetry::telemetry_context> telemetry_context,
-  std::optional<int> device_id)
+  exec::thread_pool_config config)
   : _query_lifecycle(lifecycle),
     _config(std::move(config)),
     // Shared with the task_scheduler's queue so both derive a task's query the same way; see
     // pipeline::index_keys_for.
-    _task_queue(&pipeline::index_keys_for),
-    _telemetry_context(std::move(telemetry_context)),
-    _task_queue_telemetry(_telemetry_context->context().task_queue_observer()->handle())
-
+    _task_queue(&pipeline::index_keys_for)
 {
-  _task_queue_telemetry.created({
-    .worker_id = _telemetry_context->worker_id(),
-    .gpu_device_id =
-      device_id.has_value()
-        ? std::optional(_telemetry_context->gpu_device_telemetry_handles(*device_id).device.id())
-        : std::nullopt,
-    .label = _config.thread_name_prefix + "-task-queue",
-  });
 }
 
 itask_executor::~itask_executor() { stop(); }
@@ -69,11 +55,6 @@ bool itask_executor::schedule(std::unique_ptr<itask> input)
       submission = pipeline::begin_submission(
         _query_lifecycle, *task, "task_executor: query lifecycle registration is missing");
       if (!submission) { return false; }
-
-      if (auto* pipeline_task = dynamic_cast<pipeline::sirius_pipeline_itask*>(task.get())) {
-        pipeline_task->telemetry_fsm().queued(
-          {.queue = {.target = _task_queue_telemetry.id(), .data = {.entries = 1}}});
-      }
     }
     if (!_task_queue.try_push(task)) {
       if (auto* gpu_task = dynamic_cast<pipeline::gpu_pipeline_task*>(task.get())) {

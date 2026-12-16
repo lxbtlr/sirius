@@ -31,10 +31,6 @@
 #include "pipeline/sirius_pipeline.hpp"
 #include "planner/query.hpp"
 #include "sirius_context.hpp"
-#include "telemetry-bridge/gen/quent.hpp"
-#include "telemetry-bridge/gen/query.rs.h"
-#include "telemetry-bridge/gen/uuid.rs.h"
-#include "telemetry/telemetry_context.hpp"
 
 #include "accel/repository_manager.hpp"
 
@@ -64,21 +60,13 @@ class sirius_engine {
   friend class pipeline::sirius_meta_pipeline;
 
  public:
-  /// @p query_label and @p session_label name the query and its session in telemetry.
-  sirius_engine(duckdb::ClientContext& context,
-                sirius::query_id_t query_id,
-                const std::optional<std::string>& query_label   = std::nullopt,
-                const std::optional<std::string>& session_label = std::nullopt);
+  sirius_engine(duckdb::ClientContext& context, sirius::query_id_t query_id);
   struct execution_inputs {
     std::shared_ptr<const operator_params> operator_options;
     bool fuse_merges = true;
-    bool meld_units  = false;
   };
   /// The active window must outlive the engine and all its operations.
-  sirius_engine(const duckdb::SiriusContext::ActiveQuery& window,
-                execution_inputs inputs,
-                const std::optional<std::string>& query_label   = std::nullopt,
-                const std::optional<std::string>& session_label = std::nullopt);
+  sirius_engine(const duckdb::SiriusContext::ActiveQuery& window, execution_inputs inputs);
   ~sirius_engine();
 
   /// \brief The query_id this engine belongs to.
@@ -127,13 +115,8 @@ class sirius_engine {
   bool query_finished;
 
  private:
-  void cancel_dynamic_filter_publications() noexcept;
   void quiesce_plan_users();
-  sirius_engine(duckdb::SiriusContext& runtime,
-                query_id_t query_id,
-                execution_inputs inputs,
-                const std::optional<std::string>& query_label,
-                const std::optional<std::string>& session_label);
+  sirius_engine(duckdb::SiriusContext& runtime, query_id_t query_id, execution_inputs inputs);
   duckdb::SiriusContext& runtime_;
   execution_inputs inputs_;
   bool plan_users_quiescent_ = true;
@@ -148,8 +131,6 @@ class sirius_engine {
   /// (in sirius_interface::cleanup_internal) before the query's cleanup drains the task queues,
   /// so a task still unwinding must be able to report without touching freed memory.
   std::shared_ptr<pipeline::completion_handler> completion_handler_;
-  std::shared_ptr<const telemetry::telemetry_context> telemetry_context_;
-  quent::DynamicFsmHandle<quent::Query> query_handle_;
 };
 
 }  // namespace sirius
