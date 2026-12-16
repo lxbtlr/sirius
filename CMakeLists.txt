@@ -19,18 +19,10 @@ cmake_minimum_required(VERSION 3.30.4 FATAL_ERROR)
 project(
   sirius
   VERSION 0.0.0
-  LANGUAGES C CXX CUDA)
+  LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 option(SIRIUS_BUILD_SHARED "Build the shared Sirius library" ON)
-option(SIRIUS_BUILD_STATIC "Build the static Sirius library" OFF)
-if(SIRIUS_BUILD_STATIC AND NOT VCPKG_BUILD)
-  message(
-    FATAL_ERROR "The installed static package requires vcpkg dependencies")
-endif()
-if(NOT SIRIUS_BUILD_SHARED AND NOT SIRIUS_BUILD_STATIC)
-  message(FATAL_ERROR "Enable at least one Sirius library output")
-endif()
 option(SIRIUS_BUILD_TESTS "Build Sirius C++ tests" OFF)
 option(
   SIRIUS_DISTRIBUTION_DEFAULTS
@@ -40,10 +32,6 @@ option(
   SIRIUS_DEVELOPER_MODE
   "Developer mode: the effective configuration Sirius writes includes developer-only settings"
   OFF)
-
-# Optional features
-option(ENABLE_STREAM_CHECK
-       "Enable stream check library for debugging default stream usage" OFF)
 
 if(VCPKG_BUILD)
   set(_VCPKG_INC "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/include")
@@ -56,28 +44,13 @@ include(cmake/sirius-dependencies.cmake)
 add_library(sirius_objects OBJECT)
 add_subdirectory(src)
 
-# [upmem-strip] include(cmake/sirius-nvrtc-device-runtime.cmake)
-# [upmem-strip] include(cmake/sirius-substrait.cmake)
-
 include(cmake/sirius-targets.cmake)
 
 include(cmake/sirius-third-party.cmake)
 
 include(cmake/sirius-install.cmake)
 
-if(ENABLE_STREAM_CHECK)
-  message(
-    STATUS "Stream check library will be built (loaded dynamically at runtime)")
-  # [upmem-strip] add_subdirectory(utils/stream_check)
-else()
-  message(
-    STATUS
-      "Stream check library will not be built (runtime loading will gracefully fail)"
-  )
-endif()
-
 if(SIRIUS_BUILD_TESTS)
   include(cmake/sirius-test-sources.cmake)
   include(cmake/sirius-tests.cmake)
-  include(cmake/sirius-tpch-havoc.cmake)
 endif()

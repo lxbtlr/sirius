@@ -3,10 +3,8 @@ cmake_minimum_required(VERSION 3.30.4 FATAL_ERROR)
 project(sirius-duckdb)
 
 set(extension_name ${EXTENSION_NAME})
-if(NOT extension_name MATCHES "^sirius(_cuda(12|13))?$")
-  message(
-    FATAL_ERROR "EXTENSION_NAME must be sirius, sirius_cuda12, or sirius_cuda13"
-  )
+if(NOT extension_name STREQUAL "sirius")
+  message(FATAL_ERROR "EXTENSION_NAME must be sirius")
 endif()
 string(TOUPPER "${extension_name}" extension_name_upper)
 set_extension_version_sources(${extension_name})
@@ -115,7 +113,6 @@ endforeach()
 
 build_static_extension(${extension_name} ${EXTENSION_SOURCES})
 build_loadable_extension(${extension_name} " " ${EXTENSION_SOURCES})
-# Preserve RMM's shared device-resource registry across library boundaries.
 set_target_properties(${extension_name}_loadable_extension
                       PROPERTIES LINKER_TYPE BFD)
 

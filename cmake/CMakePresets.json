@@ -9,10 +9,6 @@
       "name": "release"
     },
     {
-      "configurePreset": "release-meld",
-      "name": "release-meld"
-    },
-    {
       "configurePreset": "relwithdebinfo",
       "name": "relwithdebinfo"
     },
@@ -56,7 +52,6 @@
     },
     {
       "cacheVariables": {
-        "CMAKE_CUDA_HOST_COMPILER": "clang++",
         "CMAKE_CXX_COMPILER": "clang++",
         "CMAKE_CXX_SCAN_FOR_MODULES": "OFF",
         "CMAKE_C_COMPILER": "clang",
@@ -70,7 +65,6 @@
       "binaryDir": "${fileDir}/../build/debug",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "CMAKE_CUDA_FLAGS_DEBUG": "-g -lineinfo -O0",
         "CMAKE_CXX_FLAGS_DEBUG": "-g -O0",
         "CMAKE_C_FLAGS_DEBUG": "-g -O0",
         "ENABLE_SANITIZER": "FALSE",
@@ -90,17 +84,6 @@
       "name": "release"
     },
     {
-      "binaryDir": "${fileDir}/../build/release-meld",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release",
-        "SIMPATICO_MELD_SOURCE_DIR": "${fileDir}/../../meld",
-        "SIRIUS_ENABLE_MELD_UNITS": "ON"
-      },
-      "displayName": "GCC Release, with Meld's decoders and execution units",
-      "inherits": "base",
-      "name": "release-meld"
-    },
-    {
       "binaryDir": "${fileDir}/../build/relwithdebinfo",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo"
@@ -113,7 +96,6 @@
       "binaryDir": "${fileDir}/../build/clang-debug",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "CMAKE_CUDA_FLAGS_DEBUG": "-g -lineinfo -O0",
         "CMAKE_CXX_FLAGS_DEBUG": "-g -O0",
         "CMAKE_C_FLAGS_DEBUG": "-g -O0",
         "ENABLE_SANITIZER": "FALSE",
@@ -144,7 +126,6 @@
     {
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
-        "CMAKE_CUDA_FLAGS": "-Xcompiler -fsanitize=$env{SIRIUS_SANITIZER_TYPE} -Xcompiler -fno-omit-frame-pointer -g",
         "CMAKE_CXX_FLAGS": "-fsanitize=$env{SIRIUS_SANITIZER_TYPE} -fno-omit-frame-pointer -g",
         "CMAKE_C_FLAGS": "-fsanitize=$env{SIRIUS_SANITIZER_TYPE} -fno-omit-frame-pointer -g",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=$env{SIRIUS_SANITIZER_TYPE}",
