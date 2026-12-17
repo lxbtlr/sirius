@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-#include "cudf/cudf_utils.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -40,15 +39,11 @@
 #include "duckdb_table_identity.hpp"
 #include "helper/type_conversions.hpp"
 #include "log/logging.hpp"
-#include "op/scan/table_scan/bound_read_view.hpp"
 #include "planner/aggregate_binding.hpp"
 #include "planner/scan_source_names.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_flat_tree.hpp"
-#include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_context.hpp"
-
-#include <cudf/utilities/traits.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -143,10 +138,24 @@ bool has_supported_types(exists_match const& match)
       match.key_type.id() != duckdb::LogicalTypeId::BIGINT) {
     return false;
   }
-  auto const value_cudf = sirius::get_cudf_type(sirius::from_duckdb(match.value_type));
-  if (!value_cudf || value_cudf->id() == cudf::type_id::BOOL8) { return false; }
-  return cudf::is_integral(*value_cudf) || cudf::is_fixed_point(*value_cudf) ||
-         cudf::is_timestamp(*value_cudf) || cudf::is_duration(*value_cudf);
+  switch (match.value_type.id()) {
+    case duckdb::LogicalTypeId::TINYINT:
+    case duckdb::LogicalTypeId::SMALLINT:
+    case duckdb::LogicalTypeId::INTEGER:
+    case duckdb::LogicalTypeId::BIGINT:
+    case duckdb::LogicalTypeId::UTINYINT:
+    case duckdb::LogicalTypeId::USMALLINT:
+    case duckdb::LogicalTypeId::UINTEGER:
+    case duckdb::LogicalTypeId::UBIGINT:
+    case duckdb::LogicalTypeId::DECIMAL:
+    case duckdb::LogicalTypeId::DATE:
+    case duckdb::LogicalTypeId::TIMESTAMP:
+    case duckdb::LogicalTypeId::TIMESTAMP_SEC:
+    case duckdb::LogicalTypeId::TIMESTAMP_MS:
+    case duckdb::LogicalTypeId::TIMESTAMP_NS:
+    case duckdb::LogicalTypeId::INTERVAL: return true;
+    default: return false;
+  }
 }
 
 /// A SEMI or ANTI join of the outer rows and T on exactly one key and one value comparison, as
@@ -518,38 +527,6 @@ duckdb::idx_t widen(duckdb::LogicalGet& get, duckdb::idx_t base)
   return slot;
 }
 
-/// Whether @p get is served from a table pinned in GPU memory that holds every column it reads.
-bool served_from_gpu_pin(duckdb::ClientContext& context, duckdb::LogicalGet const& get)
-{
-  auto const runtime = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
-  if (!runtime) { return false; }
-  auto& scan_manager = runtime->get_scan_manager();
-  std::shared_ptr<sirius::scan_manager::pinned_entry const> entry;
-  if (get.function.GetName() == "seq_scan") {
-    auto const* bind = dynamic_cast<duckdb::TableScanBindData const*>(get.bind_data.get());
-    if (bind == nullptr || !bind->table.IsDuckTable()) { return false; }
-    auto& table = bind->table.Cast<duckdb::DuckTableEntry>();
-    entry       = scan_manager.find_pinned_entry_for_duckdb_table(
-      table.ParentCatalog().GetName().GetIdentifierName(),
-      table.ParentSchema().name.GetIdentifierName(),
-      table.name.GetIdentifierName(),
-      sirius::duckdb_table_identity{table.oid, table.GetStorage().GetRowGroupCollection()});
-  } else {
-    // Other sources, such as Iceberg tables that map columns by field id, may refuse raw cached
-    // rows even for the same files.
-    auto const name = get.function.GetName().GetIdentifierName();
-    if (name != "read_parquet" && name != "parquet_scan" && name != "sirius_read_parquet") {
-      return false;
-    }
-    auto const files = resolve_parquet_scan_file_paths(name, get.bind_data.get(), get.parameters);
-    if (files.empty()) { return false; }
-    entry = scan_manager.find_pinned_entry_for_parquet_files(files);
-  }
-  return entry && entry->tier == cucascade::memory::Tier::GPU &&
-         !entry->cache_info.column_projection_for(get.GetColumnIds(), scan_source_names(get))
-            .empty();
-}
-
 /// Whether every column @p expression reads is a plain base column of @p get.
 bool reads_only(Expression const& expression, duckdb::LogicalGet const& get)
 {
@@ -578,12 +555,10 @@ unique_ptr<Expression> move_onto(unique_ptr<Expression> expression,
 
 /// Rewrite a chain of two or more matched joins (innermost first) over the same scan, one level
 /// nested in the next through its outer rows. Returns no node, consuming nothing, when the
-/// subqueries cannot share one scan, or when their table is pinned in GPU memory and their joins
-/// are estimated to fit in @p gpu_memory_budget bytes (0: unknown).
+/// subqueries cannot share one scan.
 rewritten rewrite_merged(duckdb::ClientContext& context,
                          duckdb::Binder& binder,
-                         std::vector<exists_match>& chain,
-                         std::uint64_t gpu_memory_budget)
+                         std::vector<exists_match>& chain)
 {
   std::vector<peeled_scan> scans;
   for (auto& match : chain) {
@@ -627,33 +602,6 @@ rewritten rewrite_merged(duckdb::ClientContext& context,
   }
   auto output = output_map(*chain.back().join, *outer);
   if (!output) { return {}; }
-  if (gpu_memory_budget > 0) {
-    // The joins each scan their subquery's table and hash its rows. That beats the merged
-    // aggregate only when those scans are cheap, from a pin in GPU memory, and the rows fit
-    // without spilling. The base-table row count is used because estimates of the subqueries'
-    // filters can be far too low.
-    bool pinned              = true;
-    std::uint64_t join_bytes = 0;
-    for (std::size_t i = 0; i < chain.size(); ++i) {
-      auto const& get = *scans[i].get;
-      pinned          = pinned && served_from_gpu_pin(context, get);
-      if (!get.has_estimated_cardinality) { continue; }
-      auto const row_bytes = duckdb::GetTypeIdSize(chain[i].key_type.InternalType()) +
-                             duckdb::GetTypeIdSize(chain[i].value_type.InternalType());
-      join_bytes = std::max<std::uint64_t>(join_bytes, get.estimated_cardinality * row_bytes);
-    }
-    bool const merge = !pinned || join_bytes == 0 || join_bytes > gpu_memory_budget;
-    SIRIUS_LOG_INFO(
-      "[sirius_plan_exists_rewrite] {} {} sibling EXISTS/NOT EXISTS: subquery table {} in GPU "
-      "memory, their joins would hold an estimated {} bytes against a GPU budget of {} bytes",
-      merge ? "Merging" : "Not merging",
-      chain.size(),
-      pinned ? "pinned" : "not pinned",
-      join_bytes,
-      gpu_memory_budget);
-    if (!merge) { return {}; }
-  }
-
   // ---- Nothing below declines: consume the original nodes. ----
   // The shared scan's pushed-down filters have become its subquery's predicate, so it must return
   // every row.
@@ -712,13 +660,12 @@ void rewrite_tree(duckdb::ClientContext& context,
                   duckdb::Binder& binder,
                   unique_ptr<LogicalOperator>& root,
                   unique_ptr<LogicalOperator>& slot,
-                  std::uint64_t gpu_memory_budget,
                   std::size_t& rewrites)
 {
   // Only sibling subqueries are rewritten: a lone one trades its join for a GROUP BY over the
   // same rows, which is rarely faster.
   if (auto chain = match_chain(*slot); chain.size() >= 2) {
-    if (auto merged = rewrite_merged(context, binder, chain, gpu_memory_budget); merged.node) {
+    if (auto merged = rewrite_merged(context, binder, chain); merged.node) {
       slot = std::move(merged.node);
       rewrites += chain.size();
       // Everything above that read the outer rows' columns reads them from the CTE.
@@ -727,12 +674,12 @@ void rewrite_tree(duckdb::ClientContext& context,
       replacer.stop_operator = merged.outer;
       replacer.VisitOperator(*root);
       // The outer rows, now the CTE's definition, may hold further subqueries.
-      rewrite_tree(context, binder, root, slot->children[0], gpu_memory_budget, rewrites);
+      rewrite_tree(context, binder, root, slot->children[0], rewrites);
       return;
     }
   }
   for (auto& child : slot->children) {
-    rewrite_tree(context, binder, root, child, gpu_memory_budget, rewrites);
+    rewrite_tree(context, binder, root, child, rewrites);
   }
 }
 
@@ -740,11 +687,10 @@ void rewrite_tree(duckdb::ClientContext& context,
 
 std::size_t rewrite_correlated_inequality_exists(duckdb::ClientContext& context,
                                                  duckdb::Binder& binder,
-                                                 duckdb::unique_ptr<duckdb::LogicalOperator>& plan,
-                                                 std::uint64_t gpu_memory_budget)
+                                                 duckdb::unique_ptr<duckdb::LogicalOperator>& plan)
 {
   std::size_t rewrites = 0;
-  rewrite_tree(context, binder, plan, plan, gpu_memory_budget, rewrites);
+  rewrite_tree(context, binder, plan, plan, rewrites);
   if (rewrites > 0) {
     SIRIUS_LOG_INFO(
       "[sirius_plan_exists_rewrite] Rewrote {} EXISTS/NOT EXISTS on a key and a value inequality "

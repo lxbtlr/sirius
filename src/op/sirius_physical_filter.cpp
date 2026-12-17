@@ -16,12 +16,8 @@
 
 #include "op/sirius_physical_filter.hpp"
 
-#include "data/data_batch_utils.hpp"
-#include "expression_evaluator/expression_evaluator.hpp"
-#include "telemetry/nvtx.hpp"
-
-#include <cucascade/cudf/gpu_data_representation.hpp>
-#include <cucascade/data/data_batch.hpp>
+#include "accel/data_batch.hpp"
+#include "accel/errors.hpp"
 
 namespace sirius {
 namespace op {
@@ -29,7 +25,7 @@ namespace op {
 sirius_physical_filter::sirius_physical_filter(duckdb::vector<sirius::logical_type> types,
                                                std::unique_ptr<sirius::ast::node> expression_p,
                                                std::size_t estimated_cardinality,
-                                               std::vector<cudf::size_type> output_indices_p)
+                                               std::vector<int> output_indices_p)
   : sirius_physical_operator(
       SiriusPhysicalOperatorType::FILTER, std::move(types), estimated_cardinality),
     expression(std::move(expression_p))
@@ -53,48 +49,14 @@ sirius_physical_filter::sirius_physical_filter(duckdb::vector<sirius::logical_ty
   D_ASSERT(expression != nullptr);
 }
 
-std::unique_ptr<operator_data> sirius_physical_filter::execute(const operator_data& input_data,
-                                                               ::cuda::stream_ref stream)
+std::unique_ptr<operator_data> sirius_physical_filter::execute(const operator_data& input_data)
 {
-  nvtx_scoped_range nvtx_range{"sirius_physical_filter::execute"};
   const auto& input         = dynamic_cast<const pipelineable_operator_data&>(input_data);
-  const auto& input_batches = input.get_read_only_batches();
-
-  auto const make_evaluator = [&](auto predicate) {
-    return sirius::expression_evaluator(predicate,
-                                        cudf::get_current_device_resource_ref(),
-                                        stream,
-                                        expression_policy(),
-                                        expression_evaluator::default_min_ast_size,
-                                        like_swar_fastpath_enabled(),
-                                        expression_caches());
-  };
-  auto evaluator = is_filter_set ? make_evaluator(sirius::filter_set_predicate{expression.get()})
-                                 : make_evaluator(expression.get());
-  // The predicate's operands are in plan order, which DuckDB's filter keeps whenever an operand
-  // can raise, so an AND or OR evaluates each operand only on the rows still undecided, as there.
-  // DuckDB runs the filters of a Filter Set in an order of its own instead.
-  if (!is_filter_set) { evaluator.enable_short_circuit(); }
-
-  std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
-  output_batches.reserve(input_batches.size());
-
-  for (auto const& batch : input_batches) {
-    auto view = batch.get_data()->cast<cucascade::gpu_table_representation>().get_table_view();
-    auto filtered_table = std::visit(
-      [&](const auto& indices) {
-        using IndicesType = std::decay_t<decltype(indices)>;
-        if constexpr (std::is_same_v<IndicesType, passthrough>) {
-          return evaluator.select(view);
-        } else {
-          return evaluator.select(view, indices);
-        }
-      },
-      output_columns);
-    output_batches.push_back(sirius::make_data_batch(
-      std::move(filtered_table), *batch.get_memory_space(), stream, batch_telemetry()));
+  if (input.get_data_batches().empty()) {
+    return std::make_unique<pipelineable_operator_data>(
+      std::vector<std::shared_ptr<sirius::accel::data_batch>>{}, input.get_position());
   }
-  return std::make_unique<pipelineable_operator_data>(output_batches, input.get_position());
+  throw sirius::not_supported_on_device("sirius_physical_filter::execute");
 }
 
 }  // namespace op

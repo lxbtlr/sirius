@@ -16,7 +16,6 @@
 
 #pragma once
 
-#include <nvtx3/nvtx3.hpp>
 
 #include <cassert>
 

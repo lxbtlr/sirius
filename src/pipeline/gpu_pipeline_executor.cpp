@@ -17,9 +17,6 @@
 #include "pipeline/gpu_pipeline_executor.hpp"
 
 #include "creator/task_creator.hpp"
-#include "cucascade/memory/stream_pool.hpp"
-#include "cuda/device_health.hpp"
-#include "cuda_runtime_api.h"
 #include "downgrade/downgrade_executor.hpp"
 #include "exec/leased_callable.hpp"
 #include "log/logging.hpp"
@@ -27,12 +24,6 @@
 #include "pipeline/completion_handler.hpp"
 #include "pipeline/oom_reschedule_exception.hpp"
 #include "pipeline/task_request.hpp"
-#include "telemetry-bridge/gen/quent.hpp"
-#include "telemetry/telemetry_context.hpp"
-
-#include <rmm/cuda_device.hpp>
-
-#include <util/stream_check_wrapper.hpp>
 
 #include <atomic>
 #include <cstdint>
@@ -49,13 +40,10 @@ namespace pipeline {
 gpu_pipeline_executor::gpu_pipeline_executor(
   sirius::exec::query_lifecycle_registry& lifecycle,
   exec::thread_pool_config config,
-  cucascade::memory::memory_space* mem_space,
+  sirius::accel::memory_space* mem_space,
   exec::publisher<std::unique_ptr<task_request>> task_request_publisher,
-  sirius::parallel::downgrade_executor* downgrade_executor,
-  std::shared_ptr<const telemetry::telemetry_context> telemetry_context)
-  : sirius::parallel::itask_executor(
-      lifecycle, config, std::move(telemetry_context), mem_space->get_device_id()),
-    _stream_pool(rmm::cuda_device_id{mem_space->get_device_id()}, config.num_threads),
+  sirius::parallel::downgrade_executor* downgrade_executor)
+  : sirius::parallel::itask_executor(lifecycle, config),
     _task_request_publisher(std::move(task_request_publisher)),
     _memory_space(mem_space),
     _downgrade_executor(downgrade_executor)
@@ -64,57 +52,8 @@ gpu_pipeline_executor::gpu_pipeline_executor(
 
 gpu_pipeline_executor::~gpu_pipeline_executor() { stop(); }
 
-sirius::exec::invocable<void()> gpu_pipeline_executor::get_per_thread_init()
-{
-  int device_id          = _memory_space->get_device_id();
-  auto thread_id_counter = std::make_shared<std::atomic<uint32_t>>(0);
-
-  return [device_id,
-          telemetry_context = _telemetry_context,
-          thread_prefix     = _config.thread_name_prefix,
-          thread_id_counter]() mutable {
-    const int32_t thread_id = thread_id_counter->fetch_add(1, std::memory_order_relaxed);
-
-    try {
-      auto& thread_handle = telemetry::executor_thread_telemetry_state.handle;
-      thread_handle.reset();
-      thread_handle = telemetry_context->context().executor_thread_observer()->handle();
-      thread_handle->spawned({
-        .label = std::format("{}-gpu{}-exec-{}", thread_prefix, device_id, thread_id),
-        .group_id =
-          telemetry_context->gpu_device_telemetry_handles(device_id).executor_threads.id(),
-      });
-    } catch (std::exception const& e) {
-      SIRIUS_LOG_ERROR("get_per_thread_init telemetry failed: {}", e.what());
-    }
-
-    // Per-thread init runs on a worker thread just spawned by the
-    // bounded_pool. cudaSetDevice pins this thread to the executor's GPU
-    // context; silent failure would cause every downstream CUDA call on this
-    // thread to land on GPU 0 regardless of device_id.
-    cudaError_t err = cudaSetDevice(device_id);
-    if (err != cudaSuccess) {
-      throw std::runtime_error(
-        std::format("gpu_pipeline_executor per-thread init: cudaSetDevice({}) failed: {}",
-                    device_id,
-                    cudaGetErrorString(err)));
-    }
-    sirius::util::enable_log_on_default_stream();
-  };
-}
-
 void gpu_pipeline_executor::manager_loop()
 {
-  quent::Handle<quent::TaskManagerLoopThread> manager_thread_handle =
-    _telemetry_context->context().task_manager_loop_thread_observer()->handle();
-  manager_thread_handle.spawned({
-    .label    = std::format("gpu-{}-exec-manager", _memory_space->get_device_id()),
-    .group_id = _telemetry_context->gpu_device_telemetry_handles(_memory_space->get_device_id())
-                  .manager_threads.id(),
-  });
-
-  rmm::cuda_set_device_raii set_device_guard(rmm::cuda_device_id{_memory_space->get_device_id()});
-  sirius::util::enable_log_on_default_stream();
   while (_running.load()) {
     auto slot = _bounded_pool->reserve();  // block till a thread is available
     if (!slot) {
@@ -145,14 +84,13 @@ void gpu_pipeline_executor::manager_loop()
     }
     // Everything past this point is per-task and must not be able to stop the manager thread:
     // it serves every in-flight query on this device.
-    process_task(std::move(pipeline_task), std::move(slot), manager_thread_handle);
+    process_task(std::move(pipeline_task), std::move(slot));
   }
 }
 
 void gpu_pipeline_executor::process_task(
   std::unique_ptr<parallel::itask> pipeline_task,
-  exec::bounded_thread_pool::slot slot,
-  quent::Handle<quent::TaskManagerLoopThread>& manager_thread_handle) noexcept
+  exec::bounded_thread_pool::slot slot) noexcept
 {
   // Resolved as soon as the task is known so every failure path below — including an unexpected
   // throw — fails THIS task's query rather than the engine.
@@ -181,13 +119,6 @@ void gpu_pipeline_executor::process_task(
     // another device, which prepare clones into this space) are counted in the reservation.
     auto reservation_info = gpu_task->get_estimated_reservation_size_info(_memory_space);
     auto bytes_needs      = reservation_info.reservation_size;
-    gpu_task->telemetry_fsm().reserving({
-      .requested_bytes      = reservation_info.reservation_size,
-      .input_basis          = reservation_info.input_basis,
-      .peak_estimate        = reservation_info.peak_memory_estimate,
-      .bytes_to_materialize = reservation_info.bytes_to_materialize_input,
-      .manager_thread       = {.target = manager_thread_handle.id(), .data = {}},
-    });
     // Clamp the reservation request to what this memory space can actually
     // grant (its reservation limit). The history-based estimate can balloon far
     // past capacity — a small input that once drove a near-cap peak yields a
@@ -198,8 +129,7 @@ void gpu_pipeline_executor::process_task(
     // OOM-reschedule loop until the retry cap trips and the query fails. Capping
     // at get_max_memory() keeps both the reservation and the downgrade target
     // achievable; any per-batch overflow during execution is still handled by
-    // the OOM-reschedule + tiering path. (Telemetry above intentionally reports
-    // the pre-clamp estimate so the estimator can still be analyzed.)
+    // the OOM-reschedule + tiering path.
     if (auto const space_max = _memory_space->get_max_memory();
         space_max > 0 && bytes_needs > space_max) {
       SIRIUS_LOG_DEBUG(
@@ -212,7 +142,7 @@ void gpu_pipeline_executor::process_task(
       bytes_needs = space_max;
     }
     SIRIUS_LOG_TRACE(
-      "[GPU:{}] GPU Pipeline Executor: Acquiring memory reservation for pipeline {} of {} bytes "
+      "[device:{}] GPU Pipeline Executor: Acquiring memory reservation for pipeline {} of {} bytes "
       "for task {}. Memory available: {}, total reserved: {}, max: {}",
       _memory_space->get_device_id(),
       gpu_task->get_pipeline_id(),
@@ -260,12 +190,6 @@ void gpu_pipeline_executor::process_task(
       size_t shortfall    = bytes_needs - reservation->size();
       size_t partial_size = reservation->size();
 
-      gpu_task->telemetry_fsm().downgrading({
-        .shortfall_bytes = shortfall,
-        .partial_bytes   = partial_size,
-        .manager_thread  = {manager_thread_handle.id()},
-      });
-
       SIRIUS_LOG_DEBUG(
         "GPU Pipeline Executor: requested reservation size {} but only got {} bytes, reservation "
         "shortfall {} bytes for pipeline {} "
@@ -292,7 +216,7 @@ void gpu_pipeline_executor::process_task(
 
       reservation.reset();  // release partial reservation before downgrade
 
-      std::unique_ptr<cucascade::memory::reservation> new_reservation;
+      std::unique_ptr<sirius::accel::memory_reservation> new_reservation;
       auto* mem_space = _memory_space;
       size_t freed    = 0;
       std::mutex reservation_mutex;
@@ -399,8 +323,6 @@ void gpu_pipeline_executor::process_task(
     }
     auto output_consumers = gpu_task->get_output_consumers();
     auto* pipeline        = gpu_task->get_pipeline();
-    auto exc_stream       = _stream_pool.acquire_stream(
-      cucascade::memory::exclusive_stream_pool::stream_acquire_policy::GROW);
     // Resolved once at the top of this function: every report below belongs to THIS task's query,
     // so a failure or completion can never land on another in-flight query's promise. The
     // shared_ptr also keeps the handler alive past the owning sirius_engine, which is destroyed
@@ -420,7 +342,6 @@ void gpu_pipeline_executor::process_task(
       [this,
        query_id,
        task       = std::move(pipeline_task),
-       exc_stream = std::move(exc_stream),
        consumers  = std::move(output_consumers),
        completion = std::move(completion),
        pipeline]() mutable {
@@ -428,7 +349,7 @@ void gpu_pipeline_executor::process_task(
         try {
           try {
             if (completion) completion->record_task_started();
-            task->execute(::cuda::stream_ref{exc_stream.get()});
+            task->execute();
             _tasks_executed.fetch_add(1, std::memory_order_relaxed);
           } catch (task_reschedule_exception& ex) {
             // Only THIS query's error state suppresses the reschedule. Previously one query's
@@ -443,13 +364,6 @@ void gpu_pipeline_executor::process_task(
               }
               return;
             }
-
-            // Sync the stream to ensure all memory is released before the reschedule.
-            auto const status = cudaStreamSynchronize(exc_stream.get().get());
-            check_cuda_health(status);
-            if (status != cudaSuccess)
-              throw std::runtime_error(std::string("CUDA retry synchronization failed: ") +
-                                       cudaGetErrorName(status));
 
             // Determine retry count and original task ID for this rescheduled attempt.
             auto* cur_local = dynamic_cast<gpu_pipeline_task_local_state*>(gpu_task->local_state());
@@ -518,10 +432,9 @@ void gpu_pipeline_executor::process_task(
             new_local_state->original_task_id = orig_task_id;
             if (cur_local) { new_local_state->inherit_retry_reservation_floor(*cur_local); }
 
-            // Preserve the per-task device pin across reschedule. Dropping it lets
-            // an OOM'd partition task scatter to the wrong GPU and touch a cuco
-            // table built on another device (cudaErrorInvalidValue). Only the
-            // local_state pin needs copying; a global-state pin already survives.
+            // Preserve the per-task device pin across reschedule, so an OOM'd partition task
+            // cannot move to a device that does not hold its state. Only the local_state pin
+            // needs copying; a global-state pin already survives.
             if (cur_local && cur_local->get_preferred_device_id().has_value()) {
               new_local_state->set_preferred_device_id(
                 cur_local->get_preferred_device_id().value());
@@ -544,21 +457,9 @@ void gpu_pipeline_executor::process_task(
 
             // Schedule the rescheduled task. It goes back through manager_loop()
             // to acquire a fresh reservation before execution.
-            if (auto* pipeline_task = dynamic_cast<sirius_pipeline_itask*>(task.get())) {
-              pipeline_task->set_telemetry_finalized();
-              pipeline_task->telemetry_fsm().finalizing({
-                .success = false,
-              });
-            }
             if (!_task_creator) { throw std::logic_error("GPU retry requires a task creator"); }
             _task_creator->reschedule(std::move(new_task));
             return;
-          }
-          if (auto* pipeline_task = dynamic_cast<sirius_pipeline_itask*>(task.get())) {
-            pipeline_task->set_telemetry_finalized();
-            pipeline_task->telemetry_fsm().finalizing({
-              .success = true,
-            });
           }
           // The enclosing leased callable protects the epilogue after task destruction.
           task.reset();

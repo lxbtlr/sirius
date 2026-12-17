@@ -18,7 +18,6 @@
 
 #include "pipeline/sirius_meta_pipeline.hpp"
 #include "pipeline/sirius_pipeline.hpp"
-#include "telemetry/nvtx.hpp"
 
 namespace sirius {
 namespace op {
@@ -66,10 +65,8 @@ duckdb::vector<duckdb::const_reference<sirius_physical_operator>> sirius_physica
   return children[1]->get_sources();
 }
 
-std::unique_ptr<operator_data> sirius_physical_cte::execute(const operator_data& input_data,
-                                                            ::cuda::stream_ref stream)
+std::unique_ptr<operator_data> sirius_physical_cte::execute(const operator_data& input_data)
 {
-  nvtx_scoped_range nvtx_range{"sirius_physical_cte::execute"};
   return std::make_unique<pipelineable_operator_data>(
     dynamic_cast<const pipelineable_operator_data&>(input_data).get_data_batches(),
     dynamic_cast<const pipelineable_operator_data&>(input_data).get_position());

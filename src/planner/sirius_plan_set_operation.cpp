@@ -21,17 +21,14 @@
 #include "duckdb/planner/operator/logical_set_operation.hpp"
 #include "expression/ast/node.hpp"
 #include "expression/ast/utils.hpp"
-#include "expression/join_condition.hpp"
 #include "helper/type_conversions.hpp"
-#include "op/dynamic_filter/dynamic_filter_publish_plan.hpp"
 #include "op/sirius_physical_empty_result.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"
-#include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_replicate.hpp"
 #include "op/sirius_physical_union.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
-#include "planner/sirius_plan_join_utils.hpp"
 #include "planner/sirius_plan_projection_utils.hpp"
+#include "planner/unsupported_operator.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_config.hpp"
 #include "sirius_context.hpp"
@@ -160,20 +157,6 @@ bool key_needs_collation(duckdb::ClientContext& context,
   duckdb::unique_ptr<duckdb::Expression> key =
     duckdb::make_uniq<duckdb::BoundReferenceExpression>(type, column);
   return duckdb::ExpressionBinder::PushCollation(context, key, type);
-}
-
-//! One `IS NOT DISTINCT FROM` condition per column, pairing column `i` of both inputs.
-duckdb::vector<duckdb::JoinCondition> null_safe_column_conditions(
-  duckdb::vector<duckdb::LogicalType> const& types)
-{
-  duckdb::vector<duckdb::JoinCondition> conditions;
-  conditions.reserve(types.size());
-  for (duckdb::idx_t i = 0; i < types.size(); ++i) {
-    conditions.emplace_back(duckdb::make_uniq<duckdb::BoundReferenceExpression>(types[i], i),
-                            duckdb::make_uniq<duckdb::BoundReferenceExpression>(types[i], i),
-                            duckdb::ExpressionType::COMPARE_NOT_DISTINCT_FROM);
-  }
-  return conditions;
 }
 
 //! The query's `operator_params`, including session overrides.
@@ -330,7 +313,7 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan_set_operation_all(
   std::array<duckdb::unique_ptr<sirius::op::sirius_physical_operator>, 2> arms,
   duckdb::vector<sirius::logical_type> const& key_types,
   std::size_t estimated_cardinality,
-  sirius::op::gpu_replicate_impl::limits replicate_limits)
+  sirius::op::replicate_limits replicate_limits)
 {
   auto const tag_count = input_tags(op_type, 0).size();
   auto tagged_union =
@@ -421,27 +404,11 @@ sirius_physical_plan_generator::plan_except_intersect(duckdb::LogicalSetOperatio
       std::move(arms),
       key_types,
       op.estimated_cardinality,
-      {.max_rows = std::numeric_limits<cudf::size_type>::max(), .max_bytes = max_bytes});
+      {.max_rows = std::numeric_limits<std::int32_t>::max(), .max_bytes = max_bytes});
   }
 
-  auto conditions = sirius::wrap_join_conditions(null_safe_column_conditions(op.types));
-  if (!sirius::op::sirius_physical_hash_join::are_conditions_supported(conditions,
-                                                                       set_op.join_type)) {
-    throw sirius::not_implemented_exception("{} keys not supported by the GPU hash join", name);
-  }
-
-  // Input 0 is the probe and output side, input 1 the build side.
-  auto left  = create_plan(*op.children[0]);
-  auto right = create_plan(*op.children[1]);
-  // The join and its wrappers read each input's declared `types`.
-  require_planned_schema(left->get_types(), op.types, name + " input 0");
-  require_planned_schema(right->get_types(), op.types, name + " input 1");
-
-  // Default options retain all columns and publish no dynamic filters for NULL-equal keys.
-  auto join = make_hash_join(
-    op, std::move(left), std::move(right), std::move(conditions), set_op.join_type, op_params);
-  D_ASSERT(set_operation_deduplicates(op));
-  return plan_full_row_dedup(std::move(join), op.estimated_cardinality);
+  // The distinct forms lower to a null-safe SEMI or ANTI hash join, which no device backend has.
+  throw_unsupported_operator(set_op.name);
 }
 
 }  // namespace sirius::planner

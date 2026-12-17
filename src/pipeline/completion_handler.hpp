@@ -16,7 +16,6 @@
 
 #pragma once
 
-#include "scan_manager/preparation.hpp"
 #include "transparent/replay_admission.hpp"
 
 #include <atomic>
@@ -78,7 +77,7 @@ class completion_handler {
     std::exception_ptr error,
     transparent::late_failure_cause fallback = transparent::late_failure_cause::other) noexcept
   {
-    finish_error(std::move(error), fallback, nullptr);
+    finish_error(std::move(error), fallback);
   }
 
   // Read the committed winner without inferring its type from diagnostic text.
@@ -93,7 +92,7 @@ class completion_handler {
   // physical retirement, before any frontend can enter CPU replay.
   void report_preparation_cleanup_error(std::exception_ptr error) noexcept
   {
-    finish_error(std::move(error), transparent::late_failure_cause::other, nullptr, true);
+    finish_error(std::move(error), transparent::late_failure_cause::other, true);
   }
   void throw_if_preparation_cleanup_failed() const
   {
@@ -104,20 +103,6 @@ class completion_handler {
         error = terminal_error_ ? terminal_error_ : preparation_cleanup_error_;
     }
     if (error) std::rethrow_exception(error);
-  }
-
-  void report_error(scan_manager::preparation_failure const& error) noexcept
-  {
-    try {
-      error.validate();
-      auto original = error.original;
-      if (!original)
-        original = std::make_exception_ptr(
-          transparent::classified_execution_error(error.cause, error.detail));
-      finish_error(std::move(original), error.cause, &error);
-    } catch (...) {
-      report_error(std::current_exception());
-    }
   }
 
   /**
@@ -284,24 +269,17 @@ class completion_handler {
     std::lock_guard lock(failure_mutex_);
     return failure_;
   }
-  [[nodiscard]] std::optional<op::scan::verdict_reason> failure_reason() const
-  {
-    std::lock_guard lock(failure_mutex_);
-    return failure_reason_;
-  }
   /// Window interruption source. Set before publication and shared with execution and scan workers.
   std::function<bool()> interrupted;
-  std::shared_ptr<op::scan::test_injections const> injections;
+  std::shared_ptr<transparent::test_injections const> injections;
   std::atomic<uint64_t> injected_oom_attempts{0};
-  std::atomic<uint64_t> injected_launch_attempts{0};
-  std::thread::id execution_owner;      // Set by execute before scan preparation is armed.
+  std::thread::id execution_owner;      // Set by execute before preparation is armed.
   bool non_rollbackable_state = false;  // Latched by the query thread before task submission.
 
  private:
   // terminal -> failure -> publication. Never hold these locks while draining workers.
   void finish_error(std::exception_ptr error,
                     transparent::late_failure_cause fallback,
-                    scan_manager::preparation_failure const* preparation,
                     bool cleanup_failed = false) noexcept
   {
     std::unique_lock terminal_lock(terminal_mutex_);
@@ -312,10 +290,8 @@ class completion_handler {
       std::lock_guard lock(failure_mutex_);
       // Save only the terminal winner, before waking the query thread. Allocation failure
       // in diagnostics must never prevent delivery of the original error.
-      failure_reason_ = preparation ? preparation->reason : std::nullopt;
       try {
-        failure_ = preparation ? scan_manager::classify_failure(*preparation)
-                               : transparent::classify_failure(error, fallback);
+        failure_ = transparent::classify_failure(error, fallback);
       } catch (...) {
         failure_.cause = fallback;
       }
@@ -373,7 +349,6 @@ class completion_handler {
   uint64_t released_footer_ = 0;
   mutable std::mutex failure_mutex_;
   transparent::failure_cause failure_;
-  std::optional<op::scan::verdict_reason> failure_reason_;
   std::shared_ptr<std::atomic<uint64_t>> tasks_started_;
   std::function<void(std::exception_ptr)> on_error_;
   std::promise<void> _promise;

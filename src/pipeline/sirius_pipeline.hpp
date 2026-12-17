@@ -25,7 +25,6 @@
 #include "pipeline/pipeline_build_context.hpp"
 #include "pipeline/pipeline_memory_history.hpp"
 #include "query_id.hpp"
-#include "telemetry/nvtx.hpp"
 
 #include <atomic>
 #include <exception>
@@ -48,9 +47,6 @@ namespace exec {
 class query_lifecycle_registry;
 }  // namespace exec
 
-namespace telemetry {
-class telemetry_context;
-}  // namespace telemetry
 
 namespace pipeline {
 
@@ -263,8 +259,6 @@ class sirius_pipeline : public std::enable_shared_from_this<sirius_pipeline> {
   };
   [[nodiscard]] task_creation_guard get_task_creation_lock();
 
-  [[nodiscard]] quent::Uuid pipeline_uuid() const { return _pipeline_uuid; }
-
   //! Completed-task memory and size history, owned here so upstream estimators can access it
   //! through `port::src_pipeline`.
   [[nodiscard]] pipeline_memory_history& get_memory_history() noexcept { return _memory_history; }
@@ -273,23 +267,9 @@ class sirius_pipeline : public std::enable_shared_from_this<sirius_pipeline> {
     return _memory_history;
   }
 
-  //! The SiriusContext-wide telemetry context carried in this pipeline's build
-  //! context (set at convert time in sirius_engine). Operators read it via
-  //! sirius_physical_operator::get_telemetry_context() to build data_batch probes.
-  [[nodiscard]] const telemetry::telemetry_context* get_telemetry_context() const
-  {
-    return build_ctx_.telemetry_context().get();
-  }
-
   [[nodiscard]] const sirius::operator_params& get_operator_params() const noexcept
   {
     return build_ctx_.get_operator_params();
-  }
-
-  [[nodiscard]] const std::shared_ptr<const sirius::expression_query_caches>&
-  get_expression_query_caches() const noexcept
-  {
-    return build_ctx_.get_expression_query_caches();
   }
 
  private:
@@ -351,12 +331,6 @@ class sirius_pipeline : public std::enable_shared_from_this<sirius_pipeline> {
 
   //! Completed-task history; see get_memory_history().
   pipeline_memory_history _memory_history;
-
-  //! NVTX process-wide range tracking the pipeline's active lifetime
-  std::atomic<bool> _nvtx_range_started{false};
-  nvtxRangeId_t _nvtx_pipeline_range_id{0};
-
-  quent::Uuid _pipeline_uuid{quent::now_v7()};
 };
 
 //! Rethrows the first finalize failure recorded by @p pipelines, if any. Call once no finish

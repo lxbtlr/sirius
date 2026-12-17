@@ -62,8 +62,7 @@ class sirius_physical_union : public sirius_physical_operator {
   //! The base throws for more than one child; collect every arm's sources instead.
   duckdb::vector<duckdb::const_reference<sirius_physical_operator>> get_sources() const override;
 
-  std::unique_ptr<operator_data> execute(const operator_data& input_data,
-                                         ::cuda::stream_ref stream) override;
+  std::unique_ptr<operator_data> execute(const operator_data& input_data) override;
 
   //! Distinct per arm, not cosmetic: `add_port` is last-writer-wins and repositories key by
   //! `(operator_id, port_id)`, so a shared name orphans an arm's repository. The returned view is

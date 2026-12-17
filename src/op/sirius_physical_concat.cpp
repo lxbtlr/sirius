@@ -16,10 +16,9 @@
 
 #include "op/sirius_physical_concat.hpp"
 
+#include "accel/errors.hpp"
 #include "data/data_batch_utils.hpp"
-#include "op/merge/gpu_merge_impl.hpp"
 #include "pipeline/sirius_pipeline.hpp"  // IWYU pragma: keep
-#include "telemetry/nvtx.hpp"
 
 #include <limits>
 
@@ -38,7 +37,7 @@ sirius_physical_concat::sirius_physical_concat(duckdb::vector<sirius::logical_ty
 }
 
 std::optional<std::vector<uint64_t>> sirius_physical_concat::plan_pull_for_partition(
-  ::cucascade::shared_data_repository& repo,
+  ::sirius::accel::data_repository& repo,
   std::size_t partition_idx,
   bool pipeline_finished) const
 {
@@ -51,14 +50,14 @@ std::optional<std::vector<uint64_t>> sirius_physical_concat::plan_pull_for_parti
   std::vector<uint64_t> group;
   std::size_t total_batch_size = 0;
   std::size_t total_rows       = 0;
-  constexpr auto row_limit = static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max());
+  constexpr auto row_limit = static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
   for (auto const batch_id : batch_ids) {
     auto batch_idle  = repo.get_data_batch_by_id(batch_id, partition_idx);
     auto const stats = get_batch_rows_and_bytes(*batch_idle);
     if (stats.rows.has_value()) {
       if (*stats.rows > row_limit - total_rows) {
         if (!_concat_all && !group.empty()) { return group; }
-        throw std::overflow_error("CONCAT partition exceeds the cuDF row-count limit");
+        throw std::overflow_error("CONCAT partition exceeds the 2^31 - 1 row-count limit");
       }
       total_rows += *stats.rows;
     }
@@ -136,7 +135,7 @@ std::unique_ptr<operator_data> sirius_physical_concat::get_next_task_input_data(
     auto plan = plan_pull_for_partition(*port_ptr->repo, i, pipeline_finished);
     if (!plan) { continue; }
     auto const placement = this->placement();
-    std::vector<std::shared_ptr<::cucascade::data_batch>> input_batch;
+    std::vector<std::shared_ptr<::sirius::accel::data_batch>> input_batch;
     input_batch.reserve(plan->size());
     _input_claimed = true;
     for (auto const batch_id : *plan) {
@@ -150,10 +149,8 @@ std::unique_ptr<operator_data> sirius_physical_concat::get_next_task_input_data(
   return nullptr;
 }
 
-std::unique_ptr<operator_data> sirius_physical_concat::execute(const operator_data& input_data,
-                                                               ::cuda::stream_ref stream)
+std::unique_ptr<operator_data> sirius_physical_concat::execute(const operator_data& input_data)
 {
-  nvtx_scoped_range nvtx_range{"sirius_physical_concat::execute"};
   auto partitioned_input_data = dynamic_cast<const partitioned_operator_data*>(&input_data);
   if (partitioned_input_data == nullptr) {
     throw std::runtime_error(
@@ -170,40 +167,22 @@ std::unique_ptr<operator_data> sirius_physical_concat::execute(const operator_da
   auto const placement = this->placement();
   if (input_batches.empty()) {
     return std::make_unique<partitioned_operator_data>(
-      std::vector<std::shared_ptr<cucascade::data_batch>>{}, partition_idx, *placement);
+      std::vector<std::shared_ptr<sirius::accel::data_batch>>{}, partition_idx, *placement);
   }
 
-  cucascade::memory::memory_space* space = input_batches[0].get_memory_space();
-  if (space == nullptr) { throw std::runtime_error("sirius_physical_concat: space is nullptr"); }
-  // Validate the actual GPU tables even when callers supply plain partitioned_operator_data
-  // or a representation had no row-count metadata during group selection.
-  constexpr auto row_limit = static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max());
-  std::size_t rows         = 0;
-  for (auto const& batch : input_batches) {
-    if (batch.get_memory_space() != space) {
-      throw std::runtime_error("CONCAT input was not prepared on one memory space");
-    }
-    auto const batch_rows = static_cast<std::size_t>(get_cudf_table_view(batch).num_rows());
-    if (batch_rows > row_limit - rows) {
-      throw std::overflow_error("CONCAT partition exceeds the cuDF row-count limit");
-    }
-    rows += batch_rows;
-  }
-  std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
-  output_batches.reserve(1);
   if (input_batches.size() == 1) {
     // Forward the owned input batch (idle at park); no read lock carried.
-    output_batches.push_back(partitioned_input_data->get_data_batches()[0]);
-  } else {
-    auto merged_batch = gpu_merge_impl::concat(input_batches, stream, *space, batch_telemetry());
-    output_batches.push_back(std::move(merged_batch));
+    return std::make_unique<partitioned_operator_data>(
+      std::vector<std::shared_ptr<sirius::accel::data_batch>>{
+        partitioned_input_data->get_data_batches()[0]},
+      partition_idx,
+      *placement);
   }
-  return std::make_unique<partitioned_operator_data>(output_batches, partition_idx, *placement);
+  throw sirius::not_supported_on_device("sirius_physical_concat::execute");
 }
 
-void sirius_physical_concat::sink(const operator_data& output_data, ::cuda::stream_ref stream)
+void sirius_physical_concat::sink(const operator_data& output_data)
 {
-  nvtx_scoped_range nvtx_range{"sirius_physical_concat::sink"};
   auto partitioned_output_data = dynamic_cast<const partitioned_operator_data*>(&output_data);
   if (partitioned_output_data == nullptr) {
     throw std::runtime_error("CONCAT sink requires partitioned output data");

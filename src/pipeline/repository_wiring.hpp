@@ -18,7 +18,7 @@
 
 #include "op/sirius_physical_operator.hpp"
 
-#include <cucascade/data/data_repository_manager.hpp>
+#include "accel/repository_manager.hpp"
 
 #include <functional>
 #include <memory>
@@ -34,7 +34,7 @@ class sirius_pipeline;
 //!
 //! Produced by `sirius_pipeline_converter::compute_repository_wiring()` and consumed by
 //! `materialize_repository_wiring()` at runtime, which creates the backing
-//! `cucascade::shared_data_repository` and attaches `sirius_physical_operator::port`s.
+//! `sirius::accel::data_repository` and attaches `sirius_physical_operator::port`s.
 //!
 //! The destination operator (the first operator of `dest_pipeline`, or its sink if the
 //! pipeline has no operators) is resolved at materialization time, so the descriptor
@@ -56,7 +56,7 @@ struct repository_wiring {
 //! Materialize a list of plan-time `repository_wiring` descriptors into runtime state.
 //!
 //! For each descriptor this:
-//!   1. Creates a new `cucascade::shared_data_repository` in `data_repo_manager`,
+//!   1. Creates a new `sirius::accel::data_repository` in `data_repo_manager`,
 //!      keyed by the destination operator's id and the descriptor's port id.
 //!   2. Attaches an `op::sirius_physical_operator::port` to the destination operator
 //!      (the first operator of `dest_pipeline`, or its sink if there are no operators).
@@ -66,7 +66,7 @@ struct repository_wiring {
 //! already have its pipeline id assigned (see `sirius_pipeline::set_pipeline_id`). Port
 //! insertion uses pipeline ids to keep `_ports_list` ordered.
 void materialize_repository_wiring(const std::vector<repository_wiring>& wirings,
-                                   cucascade::shared_data_repository_manager& data_repo_manager);
+                                   sirius::accel::repository_manager& data_repo_manager);
 
 //! Spill order for the repositories that `materialize_repository_wiring` created from @p wirings.
 //!
@@ -87,9 +87,9 @@ void materialize_repository_wiring(const std::vector<repository_wiring>& wirings
 //! calling thread. The function computes each consumer's rank once per call, holds only weak
 //! references to the pipelines and reads their atomic progress counters, so a spill sweep can
 //! call it from any thread.
-std::function<void(std::vector<cucascade::shared_data_repository*>&)> make_spill_order(
+std::function<void(std::vector<sirius::accel::data_repository*>&)> make_spill_order(
   const std::vector<repository_wiring>& wirings,
-  cucascade::shared_data_repository_manager& data_repo_manager);
+  sirius::accel::repository_manager& data_repo_manager);
 
 /**
  * @brief Stamp every operator in @p pipelines with a dense, 0-based id for this query.

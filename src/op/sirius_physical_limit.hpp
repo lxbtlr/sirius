@@ -42,8 +42,7 @@ class sirius_physical_unordered_streaming_limit : public sirius_physical_operato
   duckdb::BoundLimitNode offset_val;
   bool parallel;
 
-  std::unique_ptr<operator_data> execute(const operator_data& input_data,
-                                         ::cuda::stream_ref stream) override;
+  std::unique_ptr<operator_data> execute(const operator_data& input_data) override;
 
   bool is_limit_exhausted() const override
   {
@@ -79,8 +78,7 @@ class sirius_physical_unordered_streaming_limit : public sirius_physical_operato
   };
 
  private:
-  std::unique_ptr<operator_data> execute_batches(const pipelineable_operator_data& input,
-                                                 ::cuda::stream_ref stream);
+  std::unique_ptr<operator_data> execute_batches(const pipelineable_operator_data& input);
 
   std::mutex _claim_mutex;
   std::size_t _remaining_offset;
@@ -95,7 +93,7 @@ class sirius_physical_unordered_streaming_limit : public sirius_physical_operato
 /// Slice decisions are made once before execution or retries.
 class limiting_operator_data : public pipelineable_operator_data {
  public:
-  limiting_operator_data(std::vector<std::shared_ptr<cucascade::data_batch>> batches,
+  limiting_operator_data(std::vector<std::shared_ptr<sirius::accel::data_batch>> batches,
                          std::size_t begin,
                          std::size_t count,
                          std::optional<std::size_t> position = std::nullopt)
@@ -106,7 +104,7 @@ class limiting_operator_data : public pipelineable_operator_data {
   }
 
   std::unique_ptr<pipelineable_operator_data> with_batches_preserving_rows(
-    std::vector<std::shared_ptr<cucascade::data_batch>> batches) const override
+    std::vector<std::shared_ptr<sirius::accel::data_batch>> batches) const override
   {
     auto result = std::make_unique<limiting_operator_data>(
       std::move(batches), slice_begin, slice_count, get_position());
@@ -139,8 +137,7 @@ class sirius_physical_streaming_limit : public sirius_physical_operator {
   duckdb::BoundLimitNode offset_val;
   bool parallel;
 
-  std::unique_ptr<operator_data> execute(const operator_data& input_data,
-                                         ::cuda::stream_ref stream) override;
+  std::unique_ptr<operator_data> execute(const operator_data& input_data) override;
 
   bool is_source() const override { return true; }
   MemoryBarrierType input_barrier_for(const sirius_physical_operator&) const override

@@ -76,3 +76,5 @@ core.*
 
 # rattler-build output
 /output/
+.sccache
+/result

@@ -59,7 +59,6 @@ class coalesce {
 
   std::vector<std::unique_ptr<node>> children;
 
-  std::size_t cudf_ast_op_count() const;
   /// Display text shaped like DuckDB's Expression::ToString.
   [[nodiscard]] std::string to_string() const;
 

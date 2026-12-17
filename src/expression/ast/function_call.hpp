@@ -79,7 +79,6 @@ class function_call {
   [[nodiscard]] bool list_avg_uses_double() const noexcept { return list_avg_uses_double_; }
 
   [[nodiscard]] std::optional<date_arithmetic_operation> date_operation() const;
-  [[nodiscard]] std::size_t cudf_ast_op_count() const;
   /// Display text shaped like DuckDB's Expression::ToString.
   [[nodiscard]] std::string to_string() const;
 

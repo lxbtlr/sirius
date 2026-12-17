@@ -16,26 +16,15 @@
 
 #pragma once
 
-#include "compression/compressed_disk_representation.hpp"
-#include "compression/compressed_representation.hpp"
-#include "compression/spill_compression.hpp"
+#include "accel/data_batch.hpp"
+#include "accel/data_repository.hpp"
+#include "accel/memory_reservation.hpp"
+#include "accel/memory_space.hpp"
+#include "accel/representations.hpp"
+#include "accel/reservation_manager.hpp"
+#include "accel/tier.hpp"
 #include "data/convertible_data.hpp"
 #include "data/sirius_converter_registry.hpp"
-#include "log/logging.hpp"
-
-#include <cuda/stream>
-
-#include <cucascade/cuda/event.hpp>
-#include <cucascade/cudf/gpu_data_representation.hpp>
-#include <cucascade/cudf/host_data_representation.hpp>
-#include <cucascade/data/data_batch.hpp>
-#include <cucascade/data/data_repository.hpp>
-#include <cucascade/data/disk_data_representation.hpp>
-#include <cucascade/memory/common.hpp>
-#include <cucascade/memory/memory_reservation.hpp>
-#include <cucascade/memory/memory_reservation_manager.hpp>
-#include <cucascade/memory/memory_space.hpp>
-#include <memory/sirius_memory_reservation_manager.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -47,7 +36,7 @@
 namespace sirius {
 
 /**
- * @brief Concrete convertible_data wrapping a cucascade::data_batch.
+ * @brief Concrete convertible_data wrapping a sirius::accel::data_batch.
  *
  * Implements the RAII mutable lock / convert / auto-release pattern for a single
  * data_batch. Acquires mutable_data_batch via to_mutable() (blocking) or
@@ -58,18 +47,14 @@ namespace sirius {
 class convertible_data_batch : public convertible_data {
  public:
   /**
-   * @brief Construct from a shared_ptr to a cucascade data_batch.
+   * @brief Construct from a shared_ptr to a data_batch.
    * @param batch        The data batch to wrap (shared ownership retained).
    * @param source_space When non-null, convert() only moves the batch while it is still in this
-   *                     space -- the space it was picked to relieve. The batch may have moved
-   *                     since (e.g. spilled and upgraded on another GPU), and converting it with
-   *                     the caller's stream, which belongs to the original device, would then
-   *                     fail inside cuCascade ("stream belongs to CUDA device N but this
-   *                     representation's memory lives on device M"). Leave null to allow
-   *                     conversion from any space.
+   *                     space -- the space it was picked to relieve; the batch may have moved
+   *                     since. Leave null to allow conversion from any space.
    */
-  explicit convertible_data_batch(std::shared_ptr<cucascade::data_batch> batch,
-                                  cucascade::memory::memory_space const* source_space = nullptr)
+  explicit convertible_data_batch(std::shared_ptr<sirius::accel::data_batch> batch,
+                                  sirius::accel::memory_space const* source_space = nullptr)
     : _batch(std::move(batch)), _source_space(source_space)
   {
   }
@@ -82,9 +67,9 @@ class convertible_data_batch : public convertible_data {
    * convert() re-checks it under the exclusive one.
    */
   static bool should_convert(
-    cucascade::memory::memory_space const* cur_space,
-    cucascade::memory::memory_space const* source_space,
-    const std::vector<const cucascade::memory::memory_space*>& target_spaces)
+    sirius::accel::memory_space const* cur_space,
+    sirius::accel::memory_space const* source_space,
+    const std::vector<const sirius::accel::memory_space*>& target_spaces)
   {
     if (source_space != nullptr && cur_space != source_space) { return false; }
     return std::find(target_spaces.begin(), target_spaces.end(), cur_space) == target_spaces.end();
@@ -100,7 +85,6 @@ class convertible_data_batch : public convertible_data {
    * RAII destructor automatically restores the batch to idle on all exit paths.
    *
    * @param target_spaces  Candidate memory spaces to convert into (tried in order).
-   * @param stream         CUDA stream for asynchronous memory operations.
    * @param res_mgr        Reservation manager for acquiring memory in the target space.
    * @param blocking       When true, uses to_mutable() (blocks until exclusive lock acquired).
    *                       When false, uses try_to_mutable() (returns nullopt immediately if
@@ -109,12 +93,11 @@ class convertible_data_batch : public convertible_data {
    *         no conversion occurred.
    */
   std::optional<std::vector<std::size_t>> convert(
-    const std::vector<const cucascade::memory::memory_space*>& target_spaces,
-    ::cuda::stream_ref stream,
-    sirius::memory::sirius_memory_reservation_manager& res_mgr,
+    const std::vector<const sirius::accel::memory_space*>& target_spaces,
+    sirius::accel::reservation_manager& res_mgr,
     bool blocking) override
   {
-    std::optional<cucascade::mutable_data_batch> mut_opt;
+    std::optional<sirius::accel::mutable_data_batch> mut_opt;
     if (blocking) {
       mut_opt.emplace(_batch->to_mutable());
     } else {
@@ -126,13 +109,13 @@ class convertible_data_batch : public convertible_data {
     auto cur_space = mut.get_memory_space();
     if (!should_convert(cur_space, _source_space, target_spaces)) { return std::nullopt; }
 
-    // A batch going to the GPU needs room for its decoded form, which for a compressed
-    // batch is larger than what it occupies now.
+    // A batch going to a device needs room for its decoded form.
     auto const data_size = [&] {
       auto const* data = mut.get_data();
-      auto const going_to_gpu =
-        !target_spaces.empty() && target_spaces.front()->get_tier() == cucascade::memory::Tier::GPU;
-      return going_to_gpu ? data->get_uncompressed_data_size_in_bytes() : data->get_size_in_bytes();
+      auto const going_to_device =
+        !target_spaces.empty() && target_spaces.front()->get_tier() == sirius::accel::tier::DEVICE;
+      return going_to_device ? data->get_uncompressed_data_size_in_bytes()
+                             : data->get_size_in_bytes();
     }();
 
     for (std::size_t idx = 0; idx < target_spaces.size(); ++idx) {
@@ -144,52 +127,20 @@ class convertible_data_batch : public convertible_data {
       auto reservation = mem_space->make_reservation_or_null(data_size);
       if (!reservation) { continue; }
 
-      if (cudaEvent_t const writer_event = mut.get_data()->get_writer_event();
-          writer_event != nullptr) {
-        cucascade::cuda::cuda_event_view{writer_event}.wait(stream);
-      } else if (cur_space != nullptr && cur_space->get_tier() == cucascade::memory::Tier::GPU) {
-        throw std::logic_error("GPU batch must have a writer event before conversion");
-      }
-
-      // When downgrading off the GPU, rebind the source buffers' deallocation stream to this
-      // downgrade stream so that when the conversion below frees the GPU representation, the
-      // free lands on the active (downgrade) stream rather than the stream the data was
-      // originally produced on. We hold the exclusive (mutable) lock here, and convert_to()
-      // synchronizes `stream` after the D2H copy and before destroying the source
-      // representation, so the free is correctly ordered. No-op for non-GPU-table sources.
-      if (cur_space != nullptr && cur_space->get_tier() == cucascade::memory::Tier::GPU) {
-        mut.rebind_stream(stream);
-      }
-
       auto& converter_registry = sirius::converter_registry::get();
 
       switch (space->get_tier()) {
-        case cucascade::memory::Tier::GPU:
-          mut.convert_to<cucascade::gpu_table_representation>(
-            converter_registry, *reservation, stream);
+        case sirius::accel::tier::DEVICE:
+          mut.convert_to<sirius::accel::device_data_representation>(converter_registry,
+                                                                    *reservation);
           break;
-        case cucascade::memory::Tier::HOST:
-          if (try_spill_compressed<compressed_host_representation>(mut, *reservation, stream)) {
-            break;
-          }
-          // A compressed batch has no raw host form to fall back to.
-          if (is_simpatico_compressed_representation(mut.get_data())) { continue; }
-          mut.convert_to<cucascade::host_data_representation>(
-            converter_registry, *reservation, stream);
+        case sirius::accel::tier::HOST:
+          mut.convert_to<sirius::accel::host_data_representation>(converter_registry,
+                                                                  *reservation);
           break;
-        case cucascade::memory::Tier::DISK:
-          if (dynamic_cast<compressed_host_representation const*>(mut.get_data()) != nullptr) {
-            // Already compressed: write it out as is.
-            mut.convert_to<compressed_disk_representation>(
-              converter_registry, *reservation, stream);
-            break;
-          }
-          if (try_spill_compressed<compressed_disk_representation>(mut, *reservation, stream)) {
-            break;
-          }
-          if (is_simpatico_compressed_representation(mut.get_data())) { continue; }
-          mut.convert_to<cucascade::disk_data_representation>(
-            converter_registry, *reservation, stream);
+        case sirius::accel::tier::DISK:
+          mut.convert_to<sirius::accel::disk_data_representation>(converter_registry,
+                                                                  *reservation);
           break;
         default: continue;
       }
@@ -214,7 +165,7 @@ class convertible_data_batch : public convertible_data {
    * @return The batch size in bytes if it resides in the given space and could be inspected,
    *         0 otherwise.
    */
-  std::size_t bytes_in_space(cucascade::memory::memory_space* space) const override
+  std::size_t bytes_in_space(sirius::accel::memory_space* space) const override
   {
     auto ro = _batch->try_to_read_only();
     if (!ro) { return 0; }
@@ -223,42 +174,13 @@ class convertible_data_batch : public convertible_data {
   }
 
  private:
-  /**
-   * @brief Spill a GPU batch in its Simpatico-compressed form, when spill compression
-   *        applies to it.
-   *
-   * @return true when the batch now holds a @p Compressed representation; false when
-   *         it was not a candidate, or the encode declined or failed, in which case the
-   *         batch is unchanged and the caller spills it uncompressed.
-   */
-  template <typename Compressed>
-  static bool try_spill_compressed(cucascade::mutable_data_batch& mut,
-                                   cucascade::memory::reservation& reservation,
-                                   ::cuda::stream_ref stream)
-  {
-    auto* data = mut.get_data();
-    if (dynamic_cast<cucascade::gpu_table_representation*>(data) == nullptr ||
-        !compression::spill_compression_applies(data->get_size_in_bytes())) {
-      return false;
-    }
-    try {
-      mut.convert_to<Compressed>(sirius::converter_registry::get(), reservation, stream);
-      return true;
-    } catch (compression::spill_compression_declined const& e) {
-      SIRIUS_LOG_DEBUG("[spill_compression] spilling uncompressed: {}", e.what());
-    } catch (std::exception const& e) {
-      SIRIUS_LOG_DEBUG("[spill_compression] encode failed, spilling uncompressed: {}", e.what());
-    }
-    return false;
-  }
-
-  std::shared_ptr<cucascade::data_batch> _batch;
+  std::shared_ptr<sirius::accel::data_batch> _batch;
   /// Non-owning; null converts the batch from any space.
-  cucascade::memory::memory_space const* _source_space{nullptr};
+  sirius::accel::memory_space const* _source_space{nullptr};
 };
 
 /**
- * @brief Concrete convertible_data_provider wrapping a cucascade::shared_data_repository.
+ * @brief Concrete convertible_data_provider wrapping a sirius::accel::data_repository.
  *
  * Iterates partitions and batches within a shared_data_repository, filtering by idle
  * state and matching memory_space. The default iteration order is last-to-first
@@ -272,7 +194,7 @@ class convertible_data_batch_provider : public convertible_data_provider {
    * @brief Construct from a raw pointer to a shared_data_repository.
    * @param repo The repository to iterate (non-owning; caller ensures lifetime).
    */
-  explicit convertible_data_batch_provider(cucascade::shared_data_repository* repo) : _repo(repo) {}
+  explicit convertible_data_batch_provider(sirius::accel::data_repository* repo) : _repo(repo) {}
 
   /**
    * @brief Get the next convertible batch matching the given memory space.
@@ -286,7 +208,7 @@ class convertible_data_batch_provider : public convertible_data_provider {
    * @param front_to_back   Iteration direction.
    * @return A convertible_data_batch wrapping the matching batch, or nullptr.
    */
-  std::unique_ptr<convertible_data> get_next_convertible(cucascade::memory::memory_space* space,
+  std::unique_ptr<convertible_data> get_next_convertible(sirius::accel::memory_space* space,
                                                          bool front_to_back) override
   {
     auto num_parts = _repo->num_partitions();
@@ -325,7 +247,7 @@ class convertible_data_batch_provider : public convertible_data_provider {
    * @return A vector of convertible_data_batch instances (may be empty).
    */
   std::vector<std::unique_ptr<convertible_data>> get_all_convertible(
-    cucascade::memory::memory_space* space,
+    sirius::accel::memory_space* space,
     bool front_to_back,
     bool ignore_subscribed = true) override
   {
@@ -358,13 +280,12 @@ class convertible_data_batch_provider : public convertible_data_provider {
    * @brief Get the total byte size of all batches in the given memory space.
    *
    * Iterates all partitions front-to-back, summing bytes for batches residing
-   * in the specified space. Accesses batch data via to_read_only() as required
-   * by the new cucascade API.
+   * in the specified space.
    *
    * @param space The memory space to query.
    * @return Total size in bytes.
    */
-  std::size_t get_bytes_in_space(cucascade::memory::memory_space* space) const
+  std::size_t get_bytes_in_space(sirius::accel::memory_space* space) const
   {
     std::size_t total = 0;
     auto num_parts    = _repo->num_partitions();
@@ -386,9 +307,8 @@ class convertible_data_batch_provider : public convertible_data_provider {
   /**
    * @brief Try to get a matching batch by id, checking idle state and memory space.
    *
-   * Only considers batches in batch_state::idle. Accesses the memory space via
-   * to_read_only() as required by the new cucascade API (get_memory_space() is
-   * private on idle data_batch).
+   * Only considers batches in batch_state::idle. The memory space is read through a read-only
+   * accessor, since an idle data_batch does not expose it.
    *
    * @param batch_id          The batch ID to retrieve.
    * @param partition_idx     The partition containing the batch.
@@ -399,7 +319,7 @@ class convertible_data_batch_provider : public convertible_data_provider {
    */
   std::unique_ptr<convertible_data> try_get_batch(uint64_t batch_id,
                                                   std::size_t partition_idx,
-                                                  cucascade::memory::memory_space* space,
+                                                  sirius::accel::memory_space* space,
                                                   bool ignore_subscribed = true) const
   {
     auto batch = _repo->get_data_batch_by_id(batch_id, partition_idx);
@@ -409,7 +329,7 @@ class convertible_data_batch_provider : public convertible_data_provider {
     // downgrade data a task is about to use.
     if (ignore_subscribed && batch->get_subscriber_count() > 0) { return nullptr; }
 
-    if (batch->get_state() != cucascade::batch_state::idle) { return nullptr; }
+    if (batch->get_state() != sirius::accel::batch_state::idle) { return nullptr; }
 
     auto ro = batch->try_to_read_only();
     if (!ro) { return nullptr; }
@@ -420,7 +340,7 @@ class convertible_data_batch_provider : public convertible_data_provider {
     return nullptr;
   }
 
-  cucascade::shared_data_repository* _repo;
+  sirius::accel::data_repository* _repo;
 };
 
 }  // namespace sirius

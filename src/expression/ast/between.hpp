@@ -42,7 +42,6 @@ struct between {
     return sirius::logical_type::make(sirius::type_id::BOOLEAN);
   }
 
-  std::size_t cudf_ast_op_count() const;
   /// Display text shaped like DuckDB's Expression::ToString.
   [[nodiscard]] std::string to_string() const;
 };

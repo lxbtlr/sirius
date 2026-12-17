@@ -16,8 +16,8 @@
 
 // Single translation unit for sirius::ast::node member definitions. Keep every
 // node:: method here so they do not spread across per-feature .cpp files. The
-// per-alternative method bodies (e.g. reference::cudf_ast_op_count) live with
-// their own concerns; only node:: members belong in this file.
+// per-alternative method bodies live with their own concerns; only node:: members belong in
+// this file.
 
 #include "expression/ast/node.hpp"
 
@@ -67,11 +67,6 @@ function_call const& node::as_function_call() const
 {
   if (!is_function_call()) { throw std::bad_variant_access(); }
   return get<function_call>();
-}
-
-std::size_t node::cudf_ast_op_count() const
-{
-  return std::visit([](auto const& alt) { return alt.cudf_ast_op_count(); }, v);
 }
 
 logical_type node::return_type() const

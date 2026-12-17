@@ -19,7 +19,7 @@
 // cucascade
 #include "duckdb/common/assert.hpp"
 
-#include <cucascade/memory/fixed_size_host_memory_resource.hpp>
+#include "accel/host_block_pool.hpp"
 
 // standard library
 #include <algorithm>
@@ -49,7 +49,7 @@ template <typename T>
 struct multiple_blocks_allocation_accessor {
   using underlying_type = T;
   using multiple_blocks_allocation =
-    cucascade::memory::fixed_size_host_memory_resource::multiple_blocks_allocation;
+    sirius::accel::host_block_pool::multiple_blocks_allocation;
 
   //===----------Fields----------===//
   size_t block_size      = 0;  ///< The size of each block in bytes

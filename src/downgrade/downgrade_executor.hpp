@@ -22,14 +22,13 @@
 #include "exec/interruptible_mpmc.hpp"
 #include "exec/multi_index_priority_queue.hpp"
 #include "exec/query_lifecycle_registry.hpp"
-#include "memory/sirius_memory_reservation_manager.hpp"
+#include "accel/reservation_manager.hpp"
 #include "parallel/task.hpp"
 
-#include <cucascade/data/data_repository.hpp>
-#include <cucascade/data/data_repository_manager.hpp>
-#include <cucascade/memory/memory_reservation.hpp>
-#include <cucascade/memory/memory_space.hpp>
-#include <cucascade/memory/stream_pool.hpp>
+#include "accel/data_repository.hpp"
+#include "accel/repository_manager.hpp"
+#include "accel/memory_reservation.hpp"
+#include "accel/memory_space.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -42,11 +41,6 @@
 #include <optional>
 #include <thread>
 #include <vector>
-
-namespace cucascade::io::cache {
-class fs_cache;
-enum class reclaim_mode : std::uint8_t;
-}  // namespace cucascade::io::cache
 
 namespace sirius {
 namespace parallel {
@@ -84,7 +78,7 @@ struct downgrade_request {
  *
  * This is a standalone class with its own thread pool and request queue.
  * Request futures become ready only after dispatched workers release their captures and extracted
- * candidates are returned or retired. Dispatch failures, including stream acquisition failures,
+ * candidates are returned or retired. Dispatch failures
  * reach the future as the original exception, even if earlier workers freed memory. The executor
  * can serve subsequent requests.
  */
@@ -105,9 +99,9 @@ class downgrade_executor {
     sirius::exec::query_lifecycle_registry& lifecycle,
     exec::downgrade_executor_config config,
     sirius::data::data_repository_manager_registry& data_repo_registry,
-    cucascade::memory::memory_space_id space_id,
-    cucascade::memory::memory_space* memory_space,
-    sirius::memory::sirius_memory_reservation_manager& reservation_manager,
+    sirius::accel::memory_space_id space_id,
+    sirius::accel::memory_space* memory_space,
+    sirius::accel::reservation_manager& reservation_manager,
     sirius::exec::multi_index_priority_queue<sirius::parallel::itask>* pipeline_task_queue =
       nullptr);
 
@@ -128,15 +122,10 @@ class downgrade_executor {
   void pause();
   void resume();
 
-  /// Non-owning default-local ioctx cache, used only by HOST executors to reclaim bytes above
-  /// the prefetch reservation from their own NUMA space. Wire before start() or while paused;
-  /// the owner must pause before replacing/destroying a bound cache.
-  void set_fs_cache(cucascade::io::cache::fs_cache* cache);
-
   /**
    * @brief Get the memory space this executor is responsible for.
    */
-  cucascade::memory::memory_space_id get_space_id() const { return _space_id; }
+  sirius::accel::memory_space_id get_space_id() const { return _space_id; }
 
   /**
    * @brief Asynchronously request GPU memory reclamation.
@@ -210,27 +199,23 @@ class downgrade_executor {
  private:
   friend struct downgrade_executor_test_access;
 
-  enum class stream_acquisition_site { repository, pipeline_queue };
+  enum class dispatch_site { repository, pipeline_queue };
 
   // Tests arm this only while request processing is idle, before publishing the request. The
-  // processing thread consumes it once, before acquiring a stream.
-  struct stream_acquisition_fault {
-    stream_acquisition_site site;
+  // processing thread consumes it once, before dispatching a candidate.
+  struct dispatch_fault {
+    dispatch_site site;
     size_t skip;
     std::exception_ptr error;
     std::function<void()> before_failure;
   };
-  std::optional<stream_acquisition_fault> _stream_acquisition_fault;
+  std::optional<dispatch_fault> _dispatch_fault;
   std::exception_ptr _resume_fault;  // guarded by _lifecycle_mutex
-  void maybe_fail_stream_acquisition(stream_acquisition_site site);
+  void maybe_fail_dispatch(dispatch_site site);
 
   void processing_loop();
   void monitor_loop();
   void cancel_pending_requests();
-
-  // Processing thread only: reclaim and credit only bytes that relieve this HOST space. The
-  // credit is a best-effort estimate under a concurrent evictor; see the definition.
-  std::size_t reclaim_fs_cache(cucascade::io::cache::reclaim_mode mode, std::size_t deficit);
 
   /**
    * @brief Whether a downgrade from this executor's source tier could plausibly free memory.
@@ -256,7 +241,6 @@ class downgrade_executor {
   // Serializes lifecycle changes and cache rebinding, never acquired by executor threads.
   std::mutex _lifecycle_mutex;
   std::atomic<size_t> _monitor_requests_issued{0};
-  std::unique_ptr<cucascade::memory::exclusive_stream_pool> _stream_pool;
 
   std::mutex _monitor_cv_mutex;
   std::condition_variable _monitor_cv;
@@ -264,16 +248,15 @@ class downgrade_executor {
   /// Every in-flight query's repository manager. Memory pressure is a global condition, so
   /// spill candidates are drawn from across all live queries, not just one.
   sirius::data::data_repository_manager_registry& _data_repo_registry;
-  cucascade::memory::memory_space_id _space_id;
-  cucascade::memory::memory_space* _memory_space;
+  sirius::accel::memory_space_id _space_id;
+  sirius::accel::memory_space* _memory_space;
   std::string _source_label;
-  sirius::memory::sirius_memory_reservation_manager& _reservation_manager;
+  sirius::accel::reservation_manager& _reservation_manager;
   // Non-owning pointer into task_scheduler. SiriusContext stops this executor before destroying
   // the scheduler and its queue.
   sirius::exec::multi_index_priority_queue<sirius::parallel::itask>* _pipeline_task_queue{nullptr};
   /// Non-owning; the runtime or test fixture must outlive this executor.
   sirius::exec::query_lifecycle_registry& _query_lifecycle;
-  cucascade::io::cache::fs_cache* _fs_cache{nullptr};
 };
 
 }  // namespace parallel

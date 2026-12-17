@@ -1,7 +1,6 @@
 target_sources(
   sirius_objects
   PRIVATE aggregate_binding.cpp
-          connector_registry.cpp
           decimal_sum_input_bounds.cpp
           delim_cte_proof.cpp
           delim_cte_rewrites.cpp
@@ -10,8 +9,6 @@ target_sources(
           join_implied_filters.cpp
           join_key_nullability.cpp
           mark_join_conversion.cpp
-          prepared_expression_lowering.cpp
-          prepared_plan_lowering.cpp
           query.cpp
           query_index.cpp
           scan_column_origin.cpp
@@ -32,13 +29,10 @@ target_sources(
           sirius_plan_flat_tree.cpp
           sirius_plan_get.cpp
           sirius_plan_limit.cpp
-          sirius_plan_narrowing_policy.cpp
           sirius_plan_order.cpp
-          sirius_plan_partial_aggregate_pushdown.cpp
           sirius_plan_projection.cpp
           sirius_plan_projection_utils.cpp
           sirius_plan_cte_ref.cpp
           sirius_plan_set_operation.cpp
-          sirius_plan_sort_exchange.cpp
           sirius_plan_top_n.cpp
-          )  # [upmem-strip] removed sources: sirius_plan_window.cpp
+          )

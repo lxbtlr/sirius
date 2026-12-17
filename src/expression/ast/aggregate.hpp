@@ -86,7 +86,6 @@ class aggregate {
   [[nodiscard]] bool distinct() const noexcept { return distinct_; }
   [[nodiscard]] std::vector<order_modifier> const& order() const noexcept { return order_; }
 
-  [[nodiscard]] std::size_t cudf_ast_op_count() const;
   /// Display text shaped like DuckDB's Expression::ToString.
   [[nodiscard]] std::string to_string() const;
 

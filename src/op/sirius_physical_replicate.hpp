@@ -16,16 +16,21 @@
 
 #pragma once
 
-#include "op/replicate/gpu_replicate_impl.hpp"
 #include "op/sirius_physical_operator.hpp"
 
-#include <cudf/types.hpp>
-
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 
 namespace sirius {
 namespace op {
+
+/// Caps on each output batch of a REPLICATE.
+struct replicate_limits {
+  std::int32_t max_rows;  ///< Rows per output batch
+  std::size_t max_bytes;  ///< Bytes per output batch, exceeded by at most one row
+};
 
 /**
  * @brief A physical operator that replicates rows based on a count column, dropping that column in
@@ -34,8 +39,7 @@ namespace op {
  * The input batches are the output columns followed by the count column, which must be last. Row
  * `i` of an input batch appears `count[i]` times in the output, with the copies adjacent and in
  * input order. Each input batch becomes one or more output batches within @c
- * gpu_replicate_impl::limits. One @c execute holds the whole expansion of its input batches in
- * device memory, so the limits shape output batches but do not bound peak memory.
+ * replicate_limits.
  */
 class sirius_physical_replicate : public sirius_physical_operator {
  public:
@@ -57,7 +61,7 @@ class sirius_physical_replicate : public sirius_physical_operator {
    *         positive.
    */
   sirius_physical_replicate(duckdb::vector<sirius::logical_type> types,
-                            gpu_replicate_impl::limits output_limits,
+                            replicate_limits output_limits,
                             std::size_t estimated_cardinality);
 
   /**
@@ -65,18 +69,17 @@ class sirius_physical_replicate : public sirius_physical_operator {
    *
    * @return The output limits.
    */
-  [[nodiscard]] gpu_replicate_impl::limits const& output_limits() const noexcept
+  [[nodiscard]] replicate_limits const& output_limits() const noexcept
   {
     return _output_limits;
   }
 
   std::string params_to_string() const override;
 
-  std::unique_ptr<operator_data> execute(const operator_data& input_data,
-                                         ::cuda::stream_ref stream) override;
+  std::unique_ptr<operator_data> execute(const operator_data& input_data) override;
 
  private:
-  gpu_replicate_impl::limits _output_limits;  ///< Caps on each output batch.
+  replicate_limits _output_limits;  ///< Caps on each output batch.
 };
 
 }  // namespace op

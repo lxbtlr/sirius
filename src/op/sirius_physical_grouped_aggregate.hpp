@@ -16,8 +16,6 @@
 
 #pragma once
 
-#include "cudf/aggregation.hpp"
-#include "cudf/types.hpp"
 #include "duckdb/execution/operator/aggregate/distinct_aggregate_data.hpp"
 #include "duckdb/execution/operator/aggregate/grouped_aggregate_data.hpp"
 #include "duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp"
@@ -26,7 +24,7 @@
 #include "duckdb/parser/group_by_node.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "expression/ast/node.hpp"
-#include "op/aggregate/aggregate_op_util.hpp"
+#include "op/aggregate/aggregate_plan.hpp"
 #include "op/sirius_physical_operator.hpp"
 
 #include <atomic>
@@ -74,28 +72,17 @@ class sirius_physical_grouped_aggregate : public sirius_physical_operator {
   std::vector<std::set<std::size_t>> grouping_set_keys;
   std::vector<std::vector<std::size_t>> grouping_functions;
 
-  // Grouped aggregatge definitions for cudf compute
+  // The partial aggregates the operator computes
   std::vector<int> group_idx;
-  std::vector<cudf::aggregation::Kind> cudf_aggregates;
-  std::vector<int> cudf_aggregate_idx;
-  std::vector<std::vector<int>> cudf_aggregate_struct_col_indices;
-  /// Parallel to cudf_aggregates: the plan-time bound on |unscaled value| of a decimal or wide
+  std::vector<aggregate_kind> aggregate_kinds;
+  std::vector<int> aggregate_input_idx;
+  std::vector<std::vector<int>> aggregate_struct_col_indices;
+  /// Parallel to aggregate_kinds: the plan-time bound on |unscaled value| of a decimal or wide
   /// integer SUM input (planner::resolve_sum_input_bounds); nullopt when unproven.
-  std::vector<std::optional<std::uint64_t>> cudf_aggregate_input_max_abs;
-  /// Parallel to cudf_aggregates: true for the SUM of a wide integer SUM or AVG
+  std::vector<std::optional<std::uint64_t>> aggregate_input_max_abs;
+  /// Parallel to aggregate_kinds: true for the SUM of a wide integer SUM or AVG
   /// (see wide_integer_sum_mask), whose partial result may be DECIMAL128.
-  std::vector<bool> cudf_aggregate_is_wide_integer_sum;
-
-  /// Max groups in the previous batch for a widened BIGINT SUM to be summed as two INT64 halves
-  /// instead of over DECIMAL128. From a group-count sweep on an RTX PRO 6000: the halves win up to
-  /// 10K groups (contention on cuDF's 128-bit CAS), tie at 100K-300K, and lose from 1M on (a second
-  /// atomic per row). 64K sits inside the tie range, well below the losses.
-  static constexpr std::int64_t split_wide_sum_max_groups = 1 << 16;
-
-  /// Groups in the most recent batch this operator aggregated; -1 until the first one. Batches
-  /// that start before any count is known split: a wasted split costs a few percent at most,
-  /// while a wasted DECIMAL128 sum with few groups costs up to 3x.
-  std::atomic<std::int64_t> _last_batch_groups{-1};
+  std::vector<bool> aggregate_is_wide_integer_sum;
 
   // Partial aggregate layout and finalization metadata
   std::vector<aggregate_slot> aggregate_slots;
@@ -108,7 +95,7 @@ class sirius_physical_grouped_aggregate : public sirius_physical_operator {
 
   [[nodiscard]] grouped_aggregate_layout partial_layout() const
   {
-    return {num_output_group_columns(), cudf_aggregates.size(), aggregate_slots};
+    return {num_output_group_columns(), aggregate_kinds.size(), aggregate_slots};
   }
 
   /// Whether the aggregate computes several grouping sets or GROUPING() functions. The local
@@ -141,21 +128,13 @@ class sirius_physical_grouped_aggregate : public sirius_physical_operator {
   //! input index and COUNT reads only the validity mask, so neither is a value read.
   [[nodiscard]] std::set<std::size_t> value_read_inputs() const;
 
-  //! Alternate carriers of the local output, for set_alternate_physical_types(). The partial of a
-  //! wide integer SUM, or of an aggregate whose result is HUGEINT, is INT64 or DECIMAL128 with
-  //! scale 0; its column's alternate is whichever of the two is not its native carrier. Empty when
-  //! no slot has two carriers or `types` is not one column per cuDF aggregate after the group
-  //! columns, followed by the carried block that `make_carried_block_layout` describes.
-  [[nodiscard]] std::vector<std::optional<cudf::data_type>> wide_integer_sum_partial_types() const;
-
   // Source interface
   bool is_source() const override { return true; }
 
   // Sink interface
   bool is_sink() const override { return true; }
 
-  std::unique_ptr<operator_data> execute(const operator_data& input_data,
-                                         ::cuda::stream_ref stream) override;
+  std::unique_ptr<operator_data> execute(const operator_data& input_data) override;
 };
 
 }  // namespace op

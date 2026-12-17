@@ -99,19 +99,11 @@ class sirius_pipeline_converter {
   void setup_pipeline_parents();
   void finalize_pipeline_structure();
 
-  //! Hand the admitted GPU list to every PARTITION's sizing consumer (hash join, NLJ, merge,
-  //! dense count join), which derives the partition count and placement from it, and to every
-  //! operator that receives a PARTITION's batches (the joins' CONCATs), which then treats a
-  //! missing placement as a bug. Runs for a single GPU too, so every query gets explicit
-  //! placements.
+  //! Hand the admitted device list to every PARTITION's sizing consumer (the grouped aggregate
+  //! merge), which derives the partition count and placement from it, and to every operator that
+  //! receives a PARTITION's batches, which then treats a missing placement as a bug. Runs for a
+  //! single device too, so every query gets explicit placements.
   void configure_partition_consumers();
-
-  /// Drop dynamic-filter replica targets on GPUs outside the admitted subset. Replica spaces
-  /// are resolved during plan generation, which runs before admission, so they cover every
-  /// GPU the process owns; publishing against that set would allocate and copy a filter
-  /// replica onto GPUs this query was not admitted to. Runs regardless of GPU count — the
-  /// narrowest admission is exactly where it matters most.
-  void restrict_dynamic_filter_replicas();
 
   const pipeline_build_context build_ctx_;
 

@@ -16,11 +16,9 @@
 
 #pragma once
 
-#include "op/scan/table_scan/bound_read_view.hpp"
 #include "op/sirius_physical_operator.hpp"
-#include "planner/delim_cte_proof.hpp"
+#include "transparent/gpu_plan_validation.hpp"
 #include "transparent/plan_source_policy.hpp"
-#include "transparent/read_view_registry.hpp"
 
 #include <duckdb/common/enums/physical_operator_type.hpp>
 #include <duckdb/execution/physical_operator.hpp>
@@ -35,13 +33,13 @@ class PreparedStatementData;
 
 namespace sirius::transparent {
 
-/// \brief A DuckDB PhysicalOperator that transparently wraps Sirius GPU execution.
+/// \brief A DuckDB PhysicalOperator that transparently wraps Sirius device execution.
 ///
-/// This operator replaces DuckDB's normal physical plan when transparent GPU execution is
+/// This operator replaces DuckDB's normal physical plan when transparent device execution is
 /// enabled. It acts as a source operator: DuckDB's executor calls GetData() to retrieve
-/// results, which are produced by executing the Sirius physical plan on the GPU.
+/// results, which are produced by executing the Sirius physical plan on a device.
 ///
-/// Created by SiriusContext::OnFinalizePrepare when the query is GPU-acceleratable.
+/// Created by SiriusContext::OnFinalizePrepare when a device can run the query.
 class PhysicalSiriusExecution : public duckdb::PhysicalOperator {
  public:
   static constexpr const duckdb::PhysicalOperatorType TYPE =
@@ -51,8 +49,6 @@ class PhysicalSiriusExecution : public duckdb::PhysicalOperator {
     duckdb::PhysicalPlan& physical_plan,
     duckdb::unique_ptr<duckdb::LogicalOperator> logical_plan,
     candidate_origin logical_plan_origin,
-    std::optional<sirius::op::scan::logical_bound_read_view_capture> logical_original_views,
-    std::vector<sirius::op::scan::bound_read_view> physical_original_views,
     std::string query_sql,
     duckdb::vector<duckdb::LogicalType> types,
     duckdb::vector<duckdb::Identifier> names,
@@ -60,10 +56,7 @@ class PhysicalSiriusExecution : public duckdb::PhysicalOperator {
     plan_source_policy source_policy,
     duckdb::idx_t estimated_cardinality,
     duckdb::unique_ptr<sirius::op::sirius_physical_operator> validated_sirius_plan = nullptr,
-    std::uint64_t validated_plan_pin_epoch                                         = 0,
     std::optional<uint64_t> captured_transaction_id                                = std::nullopt,
-    std::shared_ptr<sirius::planner::delim_cte_proofs const> cte_reader_proofs     = nullptr,
-    std::uint64_t validated_distributed_query                                      = 0,
     bool plan_rewritten                                                            = false);
 
   // Source operator interface
@@ -90,19 +83,8 @@ class PhysicalSiriusExecution : public duckdb::PhysicalOperator {
   /// future executes skip straight to the replan path.
   mutable duckdb::unique_ptr<duckdb::LogicalOperator> logical_plan_;
 
-  /// Copying a SQL-replanned template cannot restore hook-original correspondence.
+  /// Whether `logical_plan_` is a copy of the optimizer hook's capture or a SQL replan.
   candidate_origin logical_plan_origin_;
-
-  /// Delim-CTE reader proofs captured with `logical_plan_`; they hold for its copies too, and for
-  /// nothing replanned from SQL. Null when the capture had none.
-  std::shared_ptr<sirius::planner::delim_cte_proofs const> cte_reader_proofs_;
-
-  /// Optimizer-hook originals, generation-stamped and keyed by LogicalGet table index.
-  /// Execution rebuilds compare candidates against this retained capture.
-  mutable std::optional<sirius::op::scan::logical_bound_read_view_capture> logical_original_views_;
-
-  /// Bound views captured from DuckDB's retained CPU plan at finalize.
-  mutable std::vector<sirius::op::scan::bound_read_view> physical_original_views_;
 
   /// Original SQL string used to re-plan when `logical_plan_` cannot be
   /// copied (e.g. queries against table functions whose bind_data does not
@@ -134,15 +116,6 @@ class PhysicalSiriusExecution : public duckdb::PhysicalOperator {
   /// The plan OnFinalizePrepare built while validating GPU support. The first GetData consumes
   /// it rather than rebuilding an identical one. Mutable: consumed from a `const` GetData.
   mutable duckdb::unique_ptr<sirius::op::sirius_physical_operator> validated_sirius_plan_;
-
-  /// Pinned-registry epoch observed while building validated_sirius_plan_. The plan bakes in
-  /// pin-derived decisions, and pin/unpin can land between that window and this operator's
-  /// execution window, so the plan is reused only while the epoch still matches.
-  std::uint64_t validated_plan_pin_epoch_ = 0;
-
-  /// The distributed query validated_sirius_plan_ runs, 0 if none. The window that reuses the
-  /// plan adopts it, so a failure aborts it on the peers and retirement waits for its sends.
-  std::uint64_t validated_distributed_query_ = 0;
 };
 
 }  // namespace sirius::transparent

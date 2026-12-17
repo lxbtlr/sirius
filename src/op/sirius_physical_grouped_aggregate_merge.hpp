@@ -16,8 +16,6 @@
 
 #pragma once
 
-#include "cudf/aggregation.hpp"
-#include "cudf/types.hpp"
 #include "duckdb/execution/operator/aggregate/distinct_aggregate_data.hpp"
 #include "duckdb/execution/operator/aggregate/grouped_aggregate_data.hpp"
 #include "duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp"
@@ -26,7 +24,7 @@
 #include "duckdb/parser/group_by_node.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "expression/ast/node.hpp"
-#include "op/aggregate/aggregate_op_util.hpp"
+#include "op/aggregate/aggregate_plan.hpp"
 #include "op/partition/partition_sizing.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_operator.hpp"
@@ -60,9 +58,9 @@ class sirius_physical_grouped_aggregate_merge : public sirius_physical_partition
   sirius_physical_grouped_aggregate_merge(
     duckdb::vector<sirius::logical_type> types,
     std::vector<int> group_idx,
-    std::vector<cudf::aggregation::Kind> cudf_aggregates,
-    std::vector<int> cudf_aggregate_idx,
-    std::vector<std::vector<int>> cudf_aggregate_struct_col_indices,
+    std::vector<aggregate_kind> aggregate_kinds,
+    std::vector<int> aggregate_input_idx,
+    std::vector<std::vector<int>> aggregate_struct_col_indices,
     std::vector<aggregate_slot> aggregate_slots,
     bool has_avg,
     bool has_count_distinct,
@@ -86,20 +84,20 @@ class sirius_physical_grouped_aggregate_merge : public sirius_physical_partition
 
   duckdb::vector<duckdb::GroupingSet> grouping_sets;
 
-  // Grouped aggregatge definitions for cudf compute
+  // The partial aggregates the operator merges
   std::vector<int> group_idx;
-  std::vector<cudf::aggregation::Kind> cudf_aggregates;
-  std::vector<int> cudf_aggregate_idx;
-  std::vector<std::vector<int>> cudf_aggregate_struct_col_indices;
+  std::vector<aggregate_kind> aggregate_kinds;
+  std::vector<int> aggregate_input_idx;
+  std::vector<std::vector<int>> aggregate_struct_col_indices;
 
   // AVG, COUNT DISTINCT and FIRST slot metadata
   std::vector<aggregate_slot> aggregate_slots;
   bool has_avg            = false;
   bool has_count_distinct = false;
 
-  /// Parallel to cudf_aggregates: true for the SUM of a wide integer SUM or AVG.
+  /// Parallel to aggregate_kinds: true for the SUM of a wide integer SUM or AVG.
   /// Derived from aggregate_slots (wide_integer_sum_mask).
-  std::vector<bool> cudf_aggregate_is_wide_integer_sum;
+  std::vector<bool> aggregate_is_wide_integer_sum;
 
   /// Number of group columns after the `group_idx` keys: the set id and GROUPING() columns of
   /// an aggregate over several grouping sets, see
@@ -132,7 +130,7 @@ class sirius_physical_grouped_aggregate_merge : public sirius_physical_partition
 
   [[nodiscard]] grouped_aggregate_layout partial_layout() const
   {
-    return {num_output_group_columns(), cudf_aggregates.size(), aggregate_slots};
+    return {num_output_group_columns(), aggregate_kinds.size(), aggregate_slots};
   }
 
   // Source interface
@@ -152,8 +150,7 @@ class sirius_physical_grouped_aggregate_merge : public sirius_physical_partition
   //! Decide the partition count for the upstream PARTITION operator that feeds this merge
   partition_strategy get_partition_strategy(const partition_sizing_input& in);
 
-  std::unique_ptr<operator_data> execute(const operator_data& input_data,
-                                         ::cuda::stream_ref stream) override;
+  std::unique_ptr<operator_data> execute(const operator_data& input_data) override;
 
  private:
   /// Consumer-owned sizing target; batch-only receivers have no sizing configuration.

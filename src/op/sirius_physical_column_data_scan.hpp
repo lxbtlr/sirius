@@ -63,8 +63,7 @@ class sirius_physical_column_data_scan : public sirius_physical_operator {
   //! For a CTE_SCAN of a delim CTE whose rewrite was proven restrictable: which read this is.
   cte_reader_role reader_role = cte_reader_role::unknown;
 
-  std::unique_ptr<operator_data> execute(const operator_data& input_data,
-                                         ::cuda::stream_ref stream) override;
+  std::unique_ptr<operator_data> execute(const operator_data& input_data) override;
 
  public:
   bool is_source() const override { return true; }

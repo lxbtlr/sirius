@@ -22,24 +22,13 @@
 #include "duckdb/planner/table_filter.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "expression/ast/node.hpp"
-#include "op/scan/table_scan/scan_contract.hpp"
 #include "op/sirius_physical_operator.hpp"
 
 #include <memory>
 #include <optional>
 
-namespace sirius::op::scan {
-class iceberg_ingestible_table_info;
-class gpu_ingestible;
-}  // namespace sirius::op::scan
-
 namespace sirius {
-namespace transparent {
-class read_view_registry;
-}
 namespace op {
-
-class sirius_dynamic_filter_set;
 
 enum scan_data_type {
   INT16,
@@ -95,12 +84,9 @@ class sirius_physical_table_scan : public sirius_physical_operator {
 
   ~sirius_physical_table_scan() override;
 
-  std::unique_ptr<scan::iceberg_ingestible_table_info> prepared_iceberg_info;
-  std::shared_ptr<scan::gpu_ingestible> prepared_ingestible;
-
   //! The table function
   duckdb::BoundTableFunction function;
-  //! Exact DuckDB output types, including nested child metadata, for the scan contract.
+  //! Exact DuckDB output types, including nested child metadata.
   duckdb::vector<duckdb::LogicalType> duckdb_types;
   //! Bind data of the function
   duckdb::unique_ptr<duckdb::FunctionData> bind_data;
@@ -124,7 +110,6 @@ class sirius_physical_table_scan : public sirius_physical_operator {
   duckdb::vector<duckdb::Value> parameters;
   //! Named parameters of the table function
   duckdb::named_argument_map_t named_parameters;
-  std::shared_ptr<sirius::op::sirius_dynamic_filter_set> sirius_dynamic_filters;
   //! Virtual columns
   duckdb::virtual_column_map_t virtual_columns;
 
@@ -150,57 +135,18 @@ class sirius_physical_table_scan : public sirius_physical_operator {
   //! Only used in optimized table scan
   bool exhausted = false;
 
-  //! When true, execute() is a no-op passthrough. Set for parquet scan
-  //! pipelines where filter and projection are handled in parquet_scan_task.
+  //! When true, execute() is a no-op passthrough.
   bool passthrough = false;
 
   //! The composite filter expression from the table filter set, if any
   std::unique_ptr<sirius::ast::node> filter_expr;
 
-  //! Persistent provenance: the physical sidecar `sirius_plan_get` installed on this scan came
-  //! from a GPU-resident pinned entry, so serving pays no host-to-GPU upload. Stamped once at
-  //! install time and never cleared, even when a later pass empties the sidecar — consumers (the
-  //! planner's `apply_tier_narrowing_policy`) additionally check `has_physical_overrides()`.
-  //! Host-tier-backed and never-sidecared scans leave it false.
-  bool sidecar_from_gpu_tier_pin = false;
-
-  //! The physical sidecar marks unpinned DuckDB-native columns the reader returns as
-  //! DICTIONARY32. Like a GPU-tier pin's, such a carrier costs nothing to produce, so the tier
-  //! narrowing policy decides which of them earn their keep; the reader is asked only for those
-  //! that remain.
-  bool sidecar_from_source_dictionaries = false;
-
-  //! Whether the reader returns output column @p output_idx as a source DICTIONARY32 carrier.
-  [[nodiscard]] bool carries_source_dictionary(std::size_t output_idx) const
-  {
-    return sidecar_from_source_dictionaries && has_physical_overrides() &&
-           output_idx < get_physical_types().size() &&
-           get_physical_types()[output_idx].id() == cudf::type_id::DICTIONARY32;
-  }
-
-  //! Candidate binding captured from the exact scan object lowered at S1.
-  std::shared_ptr<sirius::op::scan::bound_read_view const> bound_view;
-  std::vector<std::string> contract_file_paths;
-  scan::leaf_set semantic_columns;
-  uint64_t delete_preparation_time_us = 0;
-  std::shared_ptr<sirius::transparent::read_view_registry> read_views;
-  uint64_t scan_node_id                          = 0;
-  duckdb::idx_t table_index                      = duckdb::DConstants::INVALID_INDEX;
-  sirius::op::scan::scan_contract_id contract_id = 0;
-  // Stamped while building the node so a pre-declined scan can receive a
-  // registry record without resolving or capturing a candidate read view.
-  std::optional<uint64_t> contract_window_id;
-  uint64_t contract_finalize_generation = 0;
-  bool host_export_available            = true;
-  std::optional<scan::pre_decline> pre_declined;
-  std::optional<scan::iceberg_delete_inventory> delete_inventory;
-  //! Set by the plan gate when an Iceberg scan reads a row-lineage column.
-  std::optional<scan::bound_row_lineage> row_lineage;
+  //! The DuckDB table index of the scan.
+  duckdb::idx_t table_index = duckdb::DConstants::INVALID_INDEX;
 
   std::unique_ptr<operator_data> get_next_task_input_data() override;
 
-  std::unique_ptr<operator_data> execute(const operator_data& input_data,
-                                         ::cuda::stream_ref stream) override;
+  std::unique_ptr<operator_data> execute(const operator_data& input_data) override;
 
  public:
   bool is_source() const override { return true; }

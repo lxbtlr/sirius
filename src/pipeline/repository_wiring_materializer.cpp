@@ -18,8 +18,8 @@
 #include "pipeline/repository_wiring.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 
-#include <cucascade/data/data_repository.hpp>
-#include <cucascade/data/data_repository_manager.hpp>
+#include "accel/data_repository.hpp"
+#include "accel/repository_manager.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -97,14 +97,14 @@ size_t assign_operator_ids(const std::vector<std::shared_ptr<sirius_pipeline>>& 
 }
 
 void materialize_repository_wiring(const std::vector<repository_wiring>& wirings,
-                                   cucascade::shared_data_repository_manager& data_repo_manager)
+                                   sirius::accel::repository_manager& data_repo_manager)
 {
   for (const auto& wiring : wirings) {
     auto* next_op      = &destination_operator(wiring);
     const size_t op_id = next_op->get_operator_id();
 
     data_repo_manager.add_new_repository(
-      op_id, wiring.port_id, std::make_unique<::cucascade::shared_data_repository>());
+      op_id, wiring.port_id, std::make_unique<::sirius::accel::data_repository>());
 
     auto* repo = data_repo_manager.get_repository(op_id, wiring.port_id).get();
 
@@ -115,11 +115,11 @@ void materialize_repository_wiring(const std::vector<repository_wiring>& wirings
   }
 }
 
-std::function<void(std::vector<cucascade::shared_data_repository*>&)> make_spill_order(
+std::function<void(std::vector<sirius::accel::data_repository*>&)> make_spill_order(
   const std::vector<repository_wiring>& wirings,
-  cucascade::shared_data_repository_manager& data_repo_manager)
+  sirius::accel::repository_manager& data_repo_manager)
 {
-  using repository = cucascade::shared_data_repository;
+  using repository = sirius::accel::data_repository;
 
   std::vector<spill_consumer> consumers;
   std::unordered_map<const sirius_pipeline*, std::size_t> consumer_index;

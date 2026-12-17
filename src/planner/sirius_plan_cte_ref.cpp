@@ -39,9 +39,6 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalCTERef& op)
     sirius::op::SiriusPhysicalOperatorType::CTE_SCAN,
     op.estimated_cardinality,
     op.cte_index.index);
-  if (cte_reader_proofs) {
-    cte_scan->reader_role = cte_reader_proofs->role_of(op.table_index.index);
-  }
 
   materialized_cte->second.push_back(*cte_scan.get());
 

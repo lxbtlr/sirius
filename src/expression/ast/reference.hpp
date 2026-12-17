@@ -47,7 +47,6 @@ struct reference {
 
   [[nodiscard]] sirius::logical_type const& return_type() const noexcept { return return_type_; }
 
-  std::size_t cudf_ast_op_count() const;
   /// Display text shaped like DuckDB's Expression::ToString.
   [[nodiscard]] std::string to_string() const;
 

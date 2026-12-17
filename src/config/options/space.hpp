@@ -6,7 +6,7 @@
 #include "config/size.hpp"
 #include "config/validators.hpp"
 
-#include <cucascade/memory/config.hpp>
+#include "accel/accel_memory_config.hpp"
 
 #include <cstddef>
 #include <string>
@@ -16,19 +16,19 @@
 namespace sirius::config {
 
 namespace detail {
-inline const cucascade::memory::gpu_memory_space_config& gpu_space_defaults()
+inline const sirius::accel::device_memory_space_config& gpu_space_defaults()
 {
-  static const cucascade::memory::gpu_memory_space_config value{};
+  static const sirius::accel::device_memory_space_config value{};
   return value;
 }
-inline const cucascade::memory::host_memory_space_config& host_space_defaults()
+inline const sirius::accel::host_memory_space_config& host_space_defaults()
 {
-  static const cucascade::memory::host_memory_space_config value{};
+  static const sirius::accel::host_memory_space_config value{};
   return value;
 }
-inline const cucascade::memory::disk_memory_space_config& disk_space_defaults()
+inline const sirius::accel::disk_memory_space_config& disk_space_defaults()
 {
-  static const cucascade::memory::disk_memory_space_config value{};
+  static const sirius::accel::disk_memory_space_config value{};
   return value;
 }
 }  // namespace detail
@@ -37,13 +37,8 @@ inline const cucascade::memory::disk_memory_space_config& disk_space_defaults()
 struct gpu_space_options : block_base<gpu_space_options> {
   config_option<int> device_id = option<int>("device_id")
                                    .fallback(detail::gpu_space_defaults().device_id)
-                                   .describe("CUDA device of the GPU memory space")
+                                   .describe("device of the device memory space")
                                    .build();
-  /// Sirius turns per-stream reservation tracking off unless asked.
-  config_option<bool> per_stream_reservation = option<bool>("per_stream_reservation")
-                                                 .fallback(false)
-                                                 .describe("track reservations per CUDA stream")
-                                                 .build();
   config_option<double> reservation_limit_fraction =
     option<double>("reservation_limit_fraction")
       .validate(fraction{})
@@ -62,7 +57,7 @@ struct gpu_space_options : block_base<gpu_space_options> {
       .fallback(detail::gpu_space_defaults().downgrade_stop_fraction)
       .describe("GPU space usage at which spilling stops")
       .build();
-  /// 0 = no capacity configured (cuCascade's default).
+  /// 0 = no capacity configured.
   config_option<ubytes> memory_capacity =
     option<ubytes>("memory_capacity")
       .fallback(ubytes(detail::gpu_space_defaults().memory_capacity))
@@ -72,7 +67,6 @@ struct gpu_space_options : block_base<gpu_space_options> {
   auto fields()
   {
     return field_list(device_id,
-                      per_stream_reservation,
                       reservation_limit_fraction,
                       downgrade_trigger_fraction,
                       downgrade_stop_fraction,
@@ -86,11 +80,11 @@ struct gpu_space_options : block_base<gpu_space_options> {
   }
 };
 
-/// One `sirius.space.host[]` entry: a pinned host memory space, described directly.
+/// One `sirius.space.host[]` entry: a host memory space, described directly.
 struct host_space_options : block_base<host_space_options> {
   config_option<int> numa_id = option<int>("numa_id")
                                  .fallback(detail::host_space_defaults().numa_id)
-                                 .describe("NUMA node of the pinned host memory space")
+                                 .describe("NUMA node of the host memory space")
                                  .build();
   config_option<double> reservation_limit_fraction =
     option<double>("reservation_limit_fraction")
@@ -117,16 +111,16 @@ struct host_space_options : block_base<host_space_options> {
       .build();
   config_option<ubytes> block_size = option<ubytes>("block_size")
                                        .fallback(ubytes(detail::host_space_defaults().block_size))
-                                       .describe("allocation block size of the pinned host pool")
+                                       .describe("allocation block size of the host pool")
                                        .build();
   config_option<std::size_t> pool_size = option<std::size_t>("pool_size")
                                            .fallback(detail::host_space_defaults().pool_size)
-                                           .describe("allocation blocks per pinned host pool")
+                                           .describe("allocation blocks per host pool")
                                            .build();
   config_option<std::size_t> initial_number_pools =
     option<std::size_t>("initial_number_pools")
       .fallback(detail::host_space_defaults().initial_number_pools)
-      .describe("pinned host pools pre-allocated at startup")
+      .describe("host pools pre-allocated at startup")
       .build();
 
   auto fields()
@@ -163,13 +157,8 @@ struct disk_space_options : block_base<disk_space_options> {
       .fallback(ubytes(detail::disk_space_defaults().memory_capacity))
       .describe("maximum disk space for spill files")
       .build();
-  /// false: the spill files are always read and written through io_uring.
-  config_option<bool> allow_gds = option<bool>("allow_gds")
-                                    .fallback(detail::disk_space_defaults().allow_gds)
-                                    .describe("let spills use GPUDirect Storage where it is served")
-                                    .build();
 
-  auto fields() { return field_list(disk_id, mount_path, memory_capacity, allow_gds); }
+  auto fields() { return field_list(disk_id, mount_path, memory_capacity); }
 };
 
 /// `sirius.space`: memory spaces listed one by one (the low-level alternative to sirius.memory).

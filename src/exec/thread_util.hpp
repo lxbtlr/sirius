@@ -18,11 +18,15 @@
 
 #include "log/logging.hpp"
 
-#include <cucascade/exec/thread_util.hpp>
+#include <pthread.h>
 #include <sched.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string_view>
 #include <exception>
 #include <span>
 #include <stdexcept>
@@ -31,13 +35,87 @@
 #include <tuple>
 #include <vector>
 
+/// Best-effort wrappers for a thread's name, CPU affinity, scheduling policy and niceness. The
+/// setters return false on failure instead of throwing.
+namespace sirius::exec::thread_util {
+
+/// Linux caps thread names at 15 characters; longer names are truncated.
+inline constexpr std::size_t max_thread_name_len = 15;
+
+[[nodiscard]] bool set_thread_name(pthread_t handle, std::string_view name) noexcept;
+[[nodiscard]] bool set_thread_name(std::thread& t, std::string_view name) noexcept;
+[[nodiscard]] bool set_thread_name(std::jthread& t, std::string_view name) noexcept;
+[[nodiscard]] bool set_current_thread_name(std::string_view name) noexcept;
+/// Empty on failure.
+[[nodiscard]] std::string get_thread_name(pthread_t handle) noexcept;
+[[nodiscard]] std::string get_current_thread_name() noexcept;
+
+/// An empty list is a no-op, not "any CPU". Ids outside CPU_SETSIZE are skipped.
+[[nodiscard]] bool set_thread_affinity(pthread_t handle, std::span<int const> cpu_ids) noexcept;
+[[nodiscard]] bool set_thread_affinity(std::thread& t, std::span<int const> cpu_ids) noexcept;
+[[nodiscard]] bool set_thread_affinity(std::jthread& t, std::span<int const> cpu_ids) noexcept;
+[[nodiscard]] bool set_current_thread_affinity(std::span<int const> cpu_ids) noexcept;
+/// Empty on failure.
+[[nodiscard]] std::vector<int> get_thread_affinity(pthread_t handle) noexcept;
+[[nodiscard]] std::vector<int> get_current_thread_affinity() noexcept;
+
+/// Pin the calling thread to those of @p cpu_ids its current affinity already allows, so a
+/// narrower inherited binding (taskset, numactl) is kept. Leaves the thread as it is when none
+/// are allowed; returns false only when setting the affinity fails.
+[[nodiscard]] bool narrow_current_thread_affinity(std::span<int const> cpu_ids) noexcept;
+
+/// Applies an exact CPU mask to the calling thread and restores the original on destruction.
+/// Construction throws if the mask cannot be applied; empty is a no-op. Must be destroyed on its
+/// constructing thread.
+class scoped_thread_affinity {
+ public:
+  explicit scoped_thread_affinity(std::span<int const> cpus);
+  ~scoped_thread_affinity();
+  scoped_thread_affinity(scoped_thread_affinity const&)            = delete;
+  scoped_thread_affinity& operator=(scoped_thread_affinity const&) = delete;
+
+ private:
+  cpu_set_t _saved{};
+  bool _restore = false;
+};
+
+/// SCHED_OTHER, SCHED_BATCH, SCHED_IDLE, SCHED_FIFO and SCHED_RR. The real-time policies take a
+/// priority in [1, 99] and need CAP_SYS_NICE; the others take priority 0.
+enum class scheduling_policy : std::uint8_t { other, batch, idle, fifo, round_robin };
+
+[[nodiscard]] bool set_thread_scheduling(pthread_t handle,
+                                         scheduling_policy policy,
+                                         int priority) noexcept;
+[[nodiscard]] bool set_thread_scheduling(std::thread& t,
+                                         scheduling_policy policy,
+                                         int priority) noexcept;
+[[nodiscard]] bool set_thread_scheduling(std::jthread& t,
+                                         scheduling_policy policy,
+                                         int priority) noexcept;
+[[nodiscard]] bool set_current_thread_scheduling(scheduling_policy policy, int priority) noexcept;
+
+struct scheduling_info {
+  scheduling_policy policy{scheduling_policy::other};
+  int priority{0};
+};
+
+[[nodiscard]] std::optional<scheduling_info> get_thread_scheduling(pthread_t handle) noexcept;
+[[nodiscard]] std::optional<scheduling_info> get_current_thread_scheduling() noexcept;
+
+/// Nice value in [-20, 19] of the calling thread. Only the current thread is supported because
+/// setpriority() addresses threads by kernel TID, which a pthread_t does not expose.
+[[nodiscard]] bool set_current_thread_niceness(int nice_value) noexcept;
+[[nodiscard]] std::optional<int> get_current_thread_niceness() noexcept;
+
+/// The kernel TID of the calling thread.
+[[nodiscard]] std::uint64_t current_thread_id() noexcept;
+
+}  // namespace sirius::exec::thread_util
+
 namespace sirius::exec {
 
-namespace thread_util = cucascade::exec::thread_util;
-
 /// Lazy startup uses the saved boundary, even from a caller pinned to one CPU.
-/// The kernel may narrow it after a deployment cpuset change. Placement discovery
-/// and affinity operations remain in cuCascade; this is the startup acceptance policy.
+/// The kernel may narrow it after a deployment cpuset change.
 class scoped_startup_affinity {
  public:
   explicit scoped_startup_affinity(std::span<int const> cpus)

@@ -16,7 +16,6 @@
 
 #include "transparent/plan_source_policy.hpp"
 
-#include "planner/connector_registry.hpp"
 #include "sirius_sql_rewrite.hpp"
 
 #include <duckdb/common/error_data.hpp>
@@ -53,39 +52,14 @@ std::string plan_source_policy::reason() const
 namespace {
 scan_source_policy classify(duckdb::BoundTableFunction const& function,
                             duckdb::FunctionData const* bind,
-                            duckdb::ClientContext& context)
+                            duckdb::ClientContext& /*context*/)
 {
+  // Every source Sirius reads is also one DuckDB reads, so each permits CPU replay.
   scan_source_policy result{
     function.GetName().GetIdentifierName(), byte_source_class::unclassified, true, ""};
-  auto const* entry = planner::lookup_connector(function, bind, context);
-  if (entry) {
-    result.source             = entry->byte_source;
-    result.permits_cpu_replay = entry->permits_cpu_replay;
-    if (result.source == byte_source_class::stream)
-      result.reason = "stream source has no CPU body";
-    else if (result.source == byte_source_class::sirius_owned_s3)
-      result.reason = "S3 CPU fallback is not supported";
-    else if (!result.permits_cpu_replay)
-      result.reason = "connector policy forbids CPU replay";
-  }
   if (auto const* files = dynamic_cast<duckdb::MultiFileBindData const*>(bind)) {
     if (!files->file_list) throw std::runtime_error("Missing bound file list");
-    // A registered entry keeps its declared policy; the bound file list can only restrict it.
-    // Without an entry the file list is the only classification available.
-    if (!entry) {
-      result.source             = byte_source_class::local_file;
-      result.permits_cpu_replay = true;
-    }
-    for (auto const& file : files->file_list->Files()) {
-      auto const& path = file.path;
-      if (path.size() > 5 && (path[0] == 's' || path[0] == 'S') && path[1] == '3' &&
-          path[2] == ':' && path[3] == '/' && path[4] == '/') {
-        result.source             = byte_source_class::sirius_owned_s3;
-        result.permits_cpu_replay = false;
-        result.reason             = "S3 CPU fallback is not supported";
-        break;
-      }
-    }
+    result.source = byte_source_class::local_file;
   }
   return result;
 }

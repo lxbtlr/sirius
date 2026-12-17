@@ -16,16 +16,22 @@
 
 #pragma once
 
-#include <cucascade/exec/config.hpp>
-
 #include <chrono>
 #include <cstddef>
 #include <optional>
+#include <string>
+#include <vector>
 
 namespace sirius::exec {
 
-using cucascade::exec::default_gpu_pipeline_num_threads;
-using cucascade::exec::thread_pool_config;
+/// Default width of the pipeline executor pool.
+inline constexpr int default_gpu_pipeline_num_threads = 4;
+
+struct thread_pool_config {
+  int num_threads{0};
+  std::string thread_name_prefix{"thread"};
+  std::vector<int> cpu_affinity_list;
+};
 
 /// Unresolved downgrade fallback; hardware resolution derives the configured default.
 inline constexpr int default_downgrade_num_threads = 1;
@@ -40,10 +46,7 @@ struct downgrade_executor_config {
   /// Set to 0 to disable the monitor loop entirely.
   std::chrono::milliseconds monitor_period{std::chrono::milliseconds{10}};
 
-  /// Copy submission granularity for GPU->HOST spill conversions. When non-zero, Sirius
-  /// replaces the builtin cucascade converter (which submits an entire batch's D2H copies as
-  /// one monolithic batched call) with a chunked one that flushes every ~copy_chunk_bytes while
-  /// the column tree is still being walked. 0 keeps the builtin converter.
+  /// Copy submission granularity for DEVICE->HOST spill conversions; 0 copies a batch at once.
   std::size_t copy_chunk_bytes{1ull << 30};
 
   /// Preferred HOST memory_space device_id (NUMA node) for the downgrade target.

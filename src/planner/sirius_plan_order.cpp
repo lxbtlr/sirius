@@ -13,43 +13,17 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
 #include "duckdb/planner/operator/logical_order.hpp"
-#include "helper/type_conversions.hpp"
-#include "op/sirius_physical_order.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
+#include "planner/unsupported_operator.hpp"
 
 namespace sirius::planner {
 
+// No device backend has a sort operator.
 duckdb::unique_ptr<sirius::op::sirius_physical_operator>
-sirius_physical_plan_generator::create_plan(duckdb::LogicalOrder& op)
+sirius_physical_plan_generator::create_plan(duckdb::LogicalOrder& /*op*/)
 {
-  D_ASSERT(op.children.size() == 1);
-
-  // Nested columns may pass through this operator, but cannot be sort keys.
-  for (auto const& order : op.orders) {
-    reject_nested_column_operation(*order.expression, "ORDER BY");
-  }
-
-  auto plan = create_plan(*op.children[0]);
-  if (!op.orders.empty()) {
-    duckdb::vector<std::size_t> projection_map;
-    if (op.HasProjectionMap()) {
-      projection_map.assign(op.projection_map.begin(), op.projection_map.end());
-    } else {
-      for (std::size_t i = 0; i < plan->types.size(); i++) {
-        projection_map.push_back(i);
-      }
-    }
-    auto order =
-      duckdb::make_uniq<sirius::op::sirius_physical_order>(sirius::from_duckdb_vec(op.types),
-                                                           std::move(op.orders),
-                                                           std::move(projection_map),
-                                                           op.estimated_cardinality);
-    order->children.push_back(std::move(plan));
-    plan = std::move(order);
-  }
-  return plan;
+  throw_unsupported_operator("ORDER_BY");
 }
 
 }  // namespace sirius::planner

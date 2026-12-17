@@ -25,7 +25,7 @@
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_projection_utils.hpp"
 
-#include <cudf/types.hpp>
+#include <cstdint>
 
 #include <memory>
 #include <vector>
@@ -83,12 +83,12 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalFilter& op)
     }
 
     duckdb::vector<sirius::logical_type> filter_types = plan->types;  // identity: keep all columns
-    std::vector<cudf::size_type> output_indices;                      // empty ⇒ keep all columns
+    std::vector<int> output_indices;                      // empty ⇒ keep all columns
     if (op.HasProjectionMap()) {
       filter_types = sirius::from_duckdb_vec(op.types);  // the projected output types, in order
       output_indices.reserve(op.projection_map.size());
       for (duckdb::idx_t const idx : op.projection_map) {
-        output_indices.push_back(static_cast<cudf::size_type>(idx));
+        output_indices.push_back(static_cast<int>(idx));
       }
     }
 

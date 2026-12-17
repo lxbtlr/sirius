@@ -16,7 +16,7 @@
 
 #pragma once
 
-#include "cuda/device_health.hpp"
+#include "accel/errors.hpp"
 #include "query_id.hpp"
 
 #include <array>
@@ -67,7 +67,7 @@ class query_lifecycle_registry {
   class runtime_unavailable_error : public std::runtime_error {
    public:
     runtime_unavailable_error()
-      : std::runtime_error("Sirius GPU runtime is unavailable after a fatal device error")
+      : std::runtime_error("Sirius device runtime is unavailable after a fatal device error")
     {
     }
   };
@@ -293,12 +293,12 @@ class query_lifecycle_registry {
   bool runtime_failed() const noexcept { return runtime_failed_.load(std::memory_order_acquire); }
 
   /// First fatal cause, including its status even when the exception text omits it.
-  /// Survives query retirement; empty when no fatal CUDA failure has been reported.
+  /// Survives query retirement; empty when no fatal device failure has been reported.
   std::string runtime_failure_message() const
   {
     std::lock_guard lock(mutex_);
-    if (runtime_failure_status_ == cudaSuccess) return {};
-    return std::string(cudaGetErrorName(runtime_failure_status_)) + ": " + runtime_failure_message_;
+    if (runtime_failure_status_.empty()) return {};
+    return runtime_failure_status_ + ": " + runtime_failure_message_;
   }
 
   /// Live owners plus the last 128 retired owners. No plans/buffers are retained by history.
@@ -520,6 +520,21 @@ class query_lifecycle_registry {
   }
 
  private:
+  /// The status of a fatal device error, or nothing for any other error.
+  static std::optional<std::string> fatal_device_status(std::exception_ptr error) noexcept
+  {
+    try {
+      std::rethrow_exception(error);
+    } catch (accel::fatal_device_error const& fatal) {
+      try {
+        return fatal.status();
+      } catch (...) {
+        return std::string{"fatal"};
+      }
+    } catch (...) {
+    }
+    return std::nullopt;
+  }
   static std::string exception_message(std::exception_ptr error) noexcept
   {
     try {
@@ -568,8 +583,8 @@ class query_lifecycle_registry {
   // Lock order: registry -> query control. Handles only lock their control; no queue or callback
   // runs under either mutex. Waiters release the registry lock before waiting on a query's CV.
   std::atomic<bool> runtime_failed_{false};
-  cudaError_t runtime_failure_status_{cudaSuccess};  // protected by mutex_
-  std::string runtime_failure_message_;              // protected by mutex_
+  std::string runtime_failure_status_;   // protected by mutex_
+  std::string runtime_failure_message_;  // protected by mutex_
   std::array<std::optional<diagnostic>, 128> history_;
   std::uint64_t completed_{0};
   mutable std::mutex mutex_;

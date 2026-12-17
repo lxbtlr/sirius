@@ -16,16 +16,14 @@
 
 #include "op/sirius_physical_partition.hpp"
 
-#include "cudf/cudf_utils.hpp"
+#include "accel/errors.hpp"
 #include "data/data_batch_utils.hpp"
 #include "log/logging.hpp"
 #include "memory/size_arithmetic.hpp"
-#include "op/partition/gpu_partition_impl.hpp"
 #include "op/sirius_physical_partition_consumer_operator.hpp"
 #include "pipeline/sirius_meta_pipeline.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "sirius_context.hpp"
-#include "telemetry/nvtx.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -123,10 +121,8 @@ MemoryBarrierType sirius_physical_partition::input_barrier_for(
   return _input_barrier;
 }
 
-std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator_data& input_data,
-                                                                  ::cuda::stream_ref stream)
+std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator_data& input_data)
 {
-  nvtx_scoped_range nvtx_range{"sirius_physical_partition::execute"};
   auto& input               = dynamic_cast<const pipelineable_operator_data&>(input_data);
   const auto& input_batches = input.get_read_only_batches();
   if (input_batches.size() != 1) {
@@ -157,7 +153,7 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator
   // the input batches; the fan-out to slots happens in sink().
   if (routing->mode != partition_mode::hash || count < 2) {
     std::vector<std::size_t> destinations;
-    std::vector<std::shared_ptr<cucascade::data_batch>> batches;
+    std::vector<std::shared_ptr<sirius::accel::data_batch>> batches;
     auto add = [&](std::size_t destination) {
       destinations.push_back(destination);
       batches.push_back(input.get_data_batches().front());
@@ -168,11 +164,11 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator
       }
     } else if (routing->mode == partition_mode::local) {
       std::optional<std::size_t> device;
-      if (space != nullptr && space->get_tier() == cucascade::memory::Tier::GPU) {
+      if (space != nullptr && space->get_tier() == sirius::accel::tier::DEVICE) {
         device = routing->placement->first_partition_for_device(space->get_device_id());
         if (!device) {
           SIRIUS_LOG_WARN(
-            "sirius_physical_partition id {}: batch on GPU {} has no slot in local placement {}; "
+            "sirius_physical_partition id {}: batch on device {} has no slot in local placement {}; "
             "using slot 0",
             this->get_operator_id(),
             space->get_device_id(),
@@ -189,59 +185,11 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator
     return result;
   }
 
-  std::vector<std::shared_ptr<cucascade::data_batch>> partitioned_results;
-  std::optional<std::uint64_t> publication_id;
-  // Narrow-passthrough observability: count input columns whose actual carrier is narrower
-  // than the native mapping of this operator's logical schema. The event reports actual batch
-  // types, so a regression anywhere in the narrow-carrier chain drops it to zero.
-  if (has_physical_overrides() && _compressed_materialization_observer != nullptr) {
-    auto& publisher = _compressed_materialization_observer->get_event_publisher();
-    // Inspect columns only when someone observes this activity.
-    if (publisher.has_subscribers(sirius::event::event_type::compressed_materialization)) {
-      auto const view = get_cudf_table_view(input_batch_ro);
-      auto const width =
-        std::min<std::size_t>(static_cast<std::size_t>(view.num_columns()), types.size());
-      uint64_t narrow_columns = 0;
-      for (std::size_t column_idx = 0; column_idx < width; ++column_idx) {
-        auto const actual = view.column(static_cast<cudf::size_type>(column_idx)).type();
-        // An alternate carrier (a widened SUM partial) is wider, not narrow.
-        if (actual != sirius::require_cudf_type(types[column_idx]) &&
-            !is_alternate_physical_type(column_idx, actual)) {
-          ++narrow_columns;
-        }
-      }
-      if (narrow_columns > 0) {
-        publisher.publish_compressed_materialization(
-          sirius::event::compressed_materialization_activity::partition_narrow_columns,
-          narrow_columns);
-      }
-    }
-  }
-  // Contribute to the accumulated filter before scattering to partitions.
-  if (_input_observer) {
-    publication_id = _input_observer->before_transform(input, input_batch_ro, stream);
-  }
-  partitioned_results = gpu_partition_impl::hash_partition(input_batch_ro,
-                                                           _spec.key_columns,
-                                                           _spec.key_cast_types,
-                                                           count,
-                                                           stream,
-                                                           *space,
-                                                           batch_telemetry(),
-                                                           cudf::DEFAULT_HASH_SEED,
-                                                           _spec.preserve_input_order);
-  std::vector<std::size_t> destinations(partitioned_results.size());
-  std::iota(destinations.begin(), destinations.end(), std::size_t{0});
-  auto result =
-    std::make_unique<routed_operator_data>(std::move(partitioned_results), std::move(destinations));
-  if (publication_id) { _input_observer->after_transform(*publication_id, *space, stream); }
-  record_actual_bytes();
-  return result;
+  throw sirius::not_supported_on_device("sirius_physical_partition::execute");
 }
 
-void sirius_physical_partition::sink(operator_data const& input_data, ::cuda::stream_ref)
+void sirius_physical_partition::sink(operator_data const& input_data)
 {
-  nvtx_scoped_range nvtx_range{"sirius_physical_partition::sink"};
   auto const& output = dynamic_cast<routed_operator_data const&>(input_data);
   auto const routing = layout();
   if (!routing) { throw std::logic_error("partition sink has no layout"); }
@@ -454,7 +402,7 @@ std::unique_ptr<operator_data> sirius_physical_partition::get_next_task_input_da
 }
 
 void sirius_physical_partition::on_input_batch_pushed(std::string_view port,
-                                                      cucascade::data_batch& batch)
+                                                      sirius::accel::data_batch& batch)
 {
   if (_input_observer) { _input_observer->on_arrival(port, batch); }
 }

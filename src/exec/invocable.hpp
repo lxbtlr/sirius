@@ -16,17 +16,12 @@
 
 #pragma once
 
-#include <cucascade/exec/invocable.hpp>
-
-#ifndef CUCASCADE_USE_ABSEIL_INVOCABLE
-// Enabled by set(CUCASCADE_USE_ABSEIL_INVOCABLE ON) in cmake/sirius-dependencies.cmake.
-#error "sirius::exec::invocable requires cucascade::exec::invocable to be absl::AnyInvocable"
-#endif
+#include <absl/functional/any_invocable.h>
 
 namespace sirius::exec {
 
-/// Move-only type-erased callable; the same absl::AnyInvocable cuCascade's exec/io layers use.
+/// Move-only type-erased callable.
 template <typename Signature>
-using invocable = cucascade::exec::invocable<Signature>;
+using invocable = absl::AnyInvocable<Signature>;
 
 }  // namespace sirius::exec

@@ -62,10 +62,9 @@ class sirius_physical_concat : public sirius_physical_partition_consumer_operato
 
   std::unique_ptr<operator_data> get_next_task_input_data() override;
 
-  std::unique_ptr<operator_data> execute(const operator_data& input_data,
-                                         ::cuda::stream_ref stream) override;
+  std::unique_ptr<operator_data> execute(const operator_data& input_data) override;
 
-  void sink(const operator_data& output_data, ::cuda::stream_ref stream) override;
+  void sink(const operator_data& output_data) override;
 
   //! Configure complete-partition grouping before the first claim. Repeating the current
   //! requirement is safe; changing it after any claim throws std::logic_error.
@@ -110,7 +109,7 @@ class sirius_physical_concat : public sirius_physical_partition_consumer_operato
    * @return Batch identifiers in pull order, or `std::nullopt` when no group is ready
    */
   [[nodiscard]] std::optional<std::vector<uint64_t>> plan_pull_for_partition(
-    ::cucascade::shared_data_repository& repo,
+    ::sirius::accel::data_repository& repo,
     std::size_t partition_idx,
     bool pipeline_finished) const;
 

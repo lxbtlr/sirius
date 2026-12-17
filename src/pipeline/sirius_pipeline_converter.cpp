@@ -17,48 +17,22 @@
 #include "pipeline/sirius_pipeline_converter.hpp"
 
 #include "log/logging.hpp"
-#include "op/scan/duckdb_native_gpu_ingestible.hpp"
-#include "op/scan/iceberg_gpu_ingestible.hpp"
-#include "op/scan/parquet_gpu_ingestible.hpp"  // IWYU pragma: keep
-#include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/sirius_physical_column_data_scan.hpp"
 #include "op/sirius_physical_cte.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"  // IWYU pragma: keep
-#include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "op/sirius_physical_operator_type.hpp"
-#include "op/sirius_physical_streaming_source.hpp"
+#include "op/sirius_physical_partition_consumer_operator.hpp"
 #include "pipeline/repository_wiring.hpp"
 #include "sirius/exception.hpp"
-#include "transparent/read_view_registry.hpp"
-
-#include <duckdb/common/types/blob.hpp>
 
 #include <algorithm>
-#include <cstdio>
 #include <functional>
 #include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-
-namespace {
-// Diagnostic label for the static filter bytes: zero-padded 64-bit FNV-1a, first eight hex digits;
-// "-" when the contract carries no static filter. Never a cache, equality or enforcement input.
-std::string static_filter_label(std::string const& bytes)
-{
-  if (bytes.empty()) return "-";
-  uint64_t hash = 14695981039346656037ull;
-  for (unsigned char c : bytes) {
-    hash ^= c;
-    hash *= 1099511628211ull;
-  }
-  char text[17];
-  std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash));
-  return std::string(text, 8);
-}
-}  // namespace
 
 namespace sirius::pipeline {
 
@@ -77,7 +51,6 @@ pipeline_conversion_result sirius_pipeline_converter::convert(sirius_meta_pipeli
   setup_pipeline_parents();
   finalize_pipeline_structure();
   configure_partition_consumers();
-  restrict_dynamic_filter_replicas();
   // Dependencies are complete after finalize_pipeline_structure; input roles were bound by
   // planning.
   reorder_pipelines_topologically(scheduled_);
@@ -315,33 +288,6 @@ void sirius_pipeline_converter::finalize_pipeline_structure()
   }
 }
 
-void sirius_pipeline_converter::restrict_dynamic_filter_replicas()
-{
-  auto const& admitted = build_ctx_.active_gpu_ids();
-  std::unordered_set<op::sirius_physical_hash_join*> joins;
-
-  auto apply_to_op = [&](op::sirius_physical_operator* op) {
-    if (auto* join = dynamic_cast<op::sirius_physical_hash_join*>(op)) { joins.insert(join); }
-  };
-  for (auto& pipe : scheduled_) {
-    if (!pipe) continue;
-    auto sink   = pipe->get_sink();
-    auto source = pipe->get_source();
-    if (sink) apply_to_op(sink.get());
-    if (source) apply_to_op(source.get());
-    // Fusion can leave a join among intermediate operators rather than at a pipeline boundary.
-    for (auto op_ref : pipe->get_operators()) {
-      apply_to_op(&op_ref.get());
-    }
-  }
-  for (auto* join : joins) {
-    join->restrict_dynamic_filter_replicas(admitted);
-  }
-  for (auto* join : joins) {
-    join->seal_dynamic_filter_plan();
-  }
-}
-
 void sirius_pipeline_converter::configure_partition_consumers()
 {
   // The engine-backed context always carries the admitted ids; only the engine-free test
@@ -399,251 +345,16 @@ std::string dump_barrier_name(op::MemoryBarrierType b)
   return "?";
 }
 
-char const* dump_source_kind(op::scan::source_kind kind)
-{
-  switch (kind) {
-    case op::scan::source_kind::duckdb_native: return "duckdb_native";
-    case op::scan::source_kind::parquet_local: return "parquet_local";
-    case op::scan::source_kind::parquet_s3: return "parquet_s3";
-    case op::scan::source_kind::stream_source: return "stream_source";
-  }
-  return "unknown";
-}
-
-char const* dump_evidence_depth(op::scan::evidence_depth depth)
-{
-  switch (depth) {
-    case op::scan::evidence_depth::path: return "path";
-    case op::scan::evidence_depth::path_and_size: return "path_and_size";
-    case op::scan::evidence_depth::path_size_and_tag: return "path_size_and_tag";
-  }
-  return "unknown";
-}
-
-std::string dump_later_checks(op::scan::later_check_set const& checks)
-{
-  static constexpr char const* names[] = {"footer_per_file",
-                                          "profile_per_file",
-                                          "schema_per_file",
-                                          "segments_per_range",
-                                          "matrix_per_range",
-                                          "host_staged",
-                                          "key_held"};
-  std::string result;
-  for (std::size_t index = 0; index < std::size(names); ++index) {
-    if (!checks.test(index)) continue;
-    if (!result.empty()) result += ",";
-    result += names[index];
-  }
-  return result.empty() ? "none" : result;
-}
-
-char const* dump_verdict(op::scan::eligibility_verdict verdict)
-{
-  switch (verdict) {
-    case op::scan::eligibility_verdict::not_evaluated: return "not_evaluated";
-    case op::scan::eligibility_verdict::supported: return "supported";
-    case op::scan::eligibility_verdict::unsupported: return "unsupported";
-    case op::scan::eligibility_verdict::incomplete: return "incomplete";
-  }
-  return "unknown";
-}
-
-char const* dump_evidence_scope(op::scan::certificate_evidence_scope scope)
-{
-  switch (scope) {
-    case op::scan::certificate_evidence_scope::none: return "none";
-    case op::scan::certificate_evidence_scope::binding_correspondence:
-      return "binding_correspondence";
-  }
-  return "unknown";
-}
-
-//! Scan identity: serialize what the ingestible will scan, so a conversion that drops
-//! identity fields (e.g. the duckdb-native pin-cache qualified name, or a parquet file
-//! list) fails the dump byte-diff instead of passing on an identical operator-type chain.
-//! The operator owns its ingestible for the whole query, so this reads the same table_info
-//! the scan manager later matches against pinned entries.
-void dump_scan_identity(std::ostringstream& out, const op::sirius_physical_operator& op)
-{
-  if (op.type == op::SiriusPhysicalOperatorType::STREAMING_SOURCE) {
-    auto const& stream = op.Cast<op::sirius_physical_streaming_source>();
-    if (stream.contract_id() != 0 && stream.read_views()) {
-      auto const& entry    = stream.read_views()->entry(stream.contract_id());
-      auto const& contract = entry.contract;
-      auto const* identity =
-        contract.view && contract.view->identity ? contract.view->identity.get() : nullptr;
-      out << "      contract: handle=" << contract.contract_id << " node=" << contract.scan_node_id
-          << " window="
-          << (entry.window_id ? std::to_string(*entry.window_id) : std::string{"none"})
-          << " finalize_generation=" << entry.finalize_generation
-          << " source=" << (identity ? identity->source.function_name : "unknown")
-          << " kind=" << (identity ? dump_source_kind(identity->source.kind) : "unknown")
-          << " hash=" << (identity ? identity->fingerprint.hash : 0)
-          << " depth=" << dump_evidence_depth(entry.eligibility.depth)
-          << " profile=" << entry.eligibility.materializer.profile << " pushdown_mode="
-          << (contract.predicates.pushdown_mode.empty() ? "none"
-                                                        : contract.predicates.pushdown_mode)
-
-          << " fingerprint=" << static_filter_label(contract.predicates.static_filter_fingerprint)
-          << " scan_cpu_replay="
-          << (contract.view && contract.view->replay_policy.permits_cpu_replay ? "permitted"
-                                                                               : "forbidden")
-          << " scan_replay_veto="
-          << (contract.view ? (contract.view->replay_policy.reason.empty()
-                                 ? "none"
-                                 : contract.view->replay_policy.reason)
-                            : "incomplete")
-          << " correspondence="
-          << (entry.eligibility.correspondence.empty() ? "none" : entry.eligibility.correspondence)
-          << " verdict=" << dump_verdict(entry.eligibility.verdict)
-          << " reason=" << static_cast<unsigned>(entry.eligibility.reason)
-          << " later_checks=" << dump_later_checks(entry.eligibility.later_checks)
-          << " added_time_us=" << entry.eligibility.cost.added_time_us
-          << " added_bytes=" << entry.eligibility.cost.added_bytes
-          << " inherited_capture_bytes=" << entry.eligibility.cost.inherited_capture_bytes
-          << " borrowed_files=" << entry.eligibility.cost.borrowed_files
-          << " delete_preparation_time_us=" << entry.eligibility.cost.delete_preparation_time_us
-          << " storage_version="
-          << (entry.eligibility.storage_version ? std::to_string(*entry.eligibility.storage_version)
-                                                : "none")
-          << " evidence_scope=" << dump_evidence_scope(entry.eligibility.evidence_scope)
-          << " outputs=" << contract.output_types.size() << "\n";
-    }
-    return;
-  }
-  if (op.type != op::SiriusPhysicalOperatorType::GPU_SCAN) { return; }
-  auto const& scan = op.Cast<op::scan::sirius_gpu_scan_operator>();
-  auto const& info = scan.get_ingestible().table_info();
-  // Iceberg first: its table info derives from parquet's, so the parquet branch would match it
-  // and describe an iceberg scan as a plain parquet one. The delete-file count belongs in the
-  // identity — two scans of the same files that apply different deletes are not the same scan.
-  if (auto const* ice = dynamic_cast<op::scan::iceberg_ingestible_table_info const*>(&info)) {
-    out << "      scan: iceberg table=" << ice->table_path
-        << " deleted_files=" << (ice->delete_data ? ice->delete_data->positional_deletes.size() : 0)
-        << " files=[";
-    for (std::size_t f = 0; f < ice->resolved_file_paths.size(); ++f) {
-      out << (f == 0 ? "" : ",") << ice->resolved_file_paths[f];
-    }
-    out << "]\n";
-  } else if (auto const* pq = dynamic_cast<op::scan::parquet_ingestible_table_info const*>(&info)) {
-    out << "      scan: parquet files=[";
-    for (std::size_t f = 0; f < pq->resolved_file_paths.size(); ++f) {
-      out << (f == 0 ? "" : ",") << pq->resolved_file_paths[f];
-    }
-    out << "]\n";
-  } else if (auto const* nat =
-               dynamic_cast<op::scan::duckdb_native_ingestible_table_info const*>(&info)) {
-    out << "      scan: duckdb table=" << nat->catalog_name << "." << nat->schema_name << "."
-        << nat->table_name << " oid=" << nat->table_identity.oid << "\n";
-  }
-
-  if (scan.contract_id() != 0 && scan.read_views()) {
-    auto const& entry    = scan.read_views()->entry(scan.contract_id());
-    auto const& contract = entry.contract;
-    auto const* identity =
-      contract.view && contract.view->identity ? contract.view->identity.get() : nullptr;
-    out << "      contract: handle=" << contract.contract_id << " node=" << contract.scan_node_id
-        << " window=" << (entry.window_id ? std::to_string(*entry.window_id) : std::string{"none"})
-        << " finalize_generation=" << entry.finalize_generation
-        << " source=" << (identity ? identity->source.function_name : "unknown")
-        << " kind=" << (identity ? dump_source_kind(identity->source.kind) : "unknown")
-        << " hash=" << (identity ? identity->fingerprint.hash : 0)
-        << " depth=" << dump_evidence_depth(entry.eligibility.depth)
-        << " profile=" << entry.eligibility.materializer.profile << " pushdown_mode="
-        << (contract.predicates.pushdown_mode.empty() ? "none" : contract.predicates.pushdown_mode)
-
-        << " fingerprint=" << static_filter_label(contract.predicates.static_filter_fingerprint)
-        << " scan_cpu_replay="
-        << (contract.view && contract.view->replay_policy.permits_cpu_replay ? "permitted"
-                                                                             : "forbidden")
-        << " scan_replay_veto="
-        << (contract.view
-              ? (contract.view->replay_policy.reason.empty() ? "none"
-                                                             : contract.view->replay_policy.reason)
-              : "incomplete")
-        << " correspondence="
-        << (entry.eligibility.correspondence.empty() ? "none" : entry.eligibility.correspondence)
-        << " verdict=" << dump_verdict(entry.eligibility.verdict)
-        << " reason=" << static_cast<unsigned>(entry.eligibility.reason)
-        << " later_checks=" << dump_later_checks(entry.eligibility.later_checks)
-        << " added_time_us=" << entry.eligibility.cost.added_time_us
-        << " added_bytes=" << entry.eligibility.cost.added_bytes
-        << " inherited_capture_bytes=" << entry.eligibility.cost.inherited_capture_bytes
-        << " borrowed_files=" << entry.eligibility.cost.borrowed_files
-        << " delete_preparation_time_us=" << entry.eligibility.cost.delete_preparation_time_us
-        << " storage_version="
-        << (entry.eligibility.storage_version ? std::to_string(*entry.eligibility.storage_version)
-                                              : "none")
-        << " evidence_scope=" << dump_evidence_scope(entry.eligibility.evidence_scope)
-        << " outputs=" << contract.output_types.size()
-        << " columns=" << contract.columns.column_ids.size()
-        << " projections=" << contract.columns.projection_ids.size()
-        << " rowid=" << contract.columns.requires_row_id;
-    if (contract.view && contract.view->selector_evidence_required) {
-      auto const& evidence = contract.view->logical_selector_evidence;
-      out << " selector_evidence=\""
-          << (evidence ? duckdb::Blob::ToString(duckdb::string_t(*evidence)) : "missing") << "\"";
-    }
-    out << "\n";
-  }
-}
-
-// Aggregate every GPU-plan scan, independently of whichever pipeline is printed first.
-void dump_plan_replay_policy(std::ostringstream& out, pipeline_conversion_result const& result)
-{
-  bool s3 = false, stream = false, incomplete = false;
-  auto visit = [&](op::sirius_physical_operator const& node) {
-    std::shared_ptr<transparent::read_view_registry> registry;
-    op::scan::scan_contract_id id = 0;
-    if (node.type == op::SiriusPhysicalOperatorType::GPU_SCAN) {
-      auto const& scan = node.Cast<op::scan::sirius_gpu_scan_operator>();
-      registry         = scan.read_views();
-      id               = scan.contract_id();
-    } else if (node.type == op::SiriusPhysicalOperatorType::STREAMING_SOURCE) {
-      auto const& scan = node.Cast<op::sirius_physical_streaming_source>();
-      registry         = scan.read_views();
-      id               = scan.contract_id();
-    } else
-      return;
-    if (!registry || !id || !registry->entry(id).contract.view) {
-      incomplete = true;
-      return;
-    }
-    auto const& policy = registry->entry(id).contract.view->replay_policy;
-    if (policy.permits_cpu_replay) return;
-    s3 |= policy.source == transparent::byte_source_class::sirius_owned_s3;
-    stream |= policy.source == transparent::byte_source_class::stream;
-    incomplete |= policy.source != transparent::byte_source_class::sirius_owned_s3 &&
-                  policy.source != transparent::byte_source_class::stream;
-  };
-  for (auto const& pipeline : result.scheduled_pipelines) {
-    if (pipeline->get_source()) visit(*pipeline->get_source());
-    for (auto const& node : pipeline->get_operators())
-      visit(node.get());
-  }
-  out << "plan_cpu_replay=" << (s3 || stream || incomplete ? "forbidden" : "permitted") << " veto=";
-  if (!s3 && !stream && !incomplete) out << "none";
-  if (s3) out << "s3";
-  if (stream) out << (s3 ? ",stream" : "stream");
-  if (incomplete) out << (s3 || stream ? ",incomplete" : "incomplete");
-  out << " scope=gpu_plan\n";
-}
-
-//! One `[pipeline N]` block: source/sink/operators with per-scan identity, shared by the
-//! canonical and raw dumps so both describe a single pipeline identically.
 void dump_pipeline_block(std::ostringstream& out, std::size_t index, const sirius_pipeline& p)
 {
   out << "[pipeline " << index << "]\n";
   out << "  source: " << dump_op_name(p.get_source().get()) << "\n";
-  if (p.get_source()) { dump_scan_identity(out, *p.get_source()); }
   out << "  sink: " << dump_op_name(p.get_sink().get()) << "\n";
   const auto ops = p.get_operators();
   out << "  operators (" << ops.size() << "):\n";
   std::size_t op_idx = 0;
   for (const auto& op_ref : ops) {
     out << "    [" << op_idx++ << "] " << dump_op_name(&op_ref.get()) << "\n";
-    dump_scan_identity(out, op_ref.get());
   }
 }
 
@@ -742,7 +453,6 @@ std::string dump_pipeline_conversion_result(const pipeline_conversion_result& re
   };
 
   std::ostringstream out;
-  dump_plan_replay_policy(out, result);
   out << "=== pipelines (" << ordered.size() << ") ===\n";
   for (std::size_t i = 0; i < ordered.size(); ++i) {
     dump_pipeline_block(out, i, *ordered[i]);
@@ -770,7 +480,6 @@ std::string dump_pipeline_schedule_raw(const pipeline_conversion_result& result)
   };
 
   std::ostringstream out;
-  dump_plan_replay_policy(out, result);
   out << "=== scheduled pipelines (" << scheduled.size() << ") ===\n";
   for (std::size_t i = 0; i < scheduled.size(); ++i) {
     dump_pipeline_block(out, i, *scheduled[i]);
